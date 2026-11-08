@@ -18,6 +18,7 @@ import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -45,6 +46,9 @@ class MiniHttpServer(
     private var acceptThread: Thread? = null
     private val startedAtNanos = System.nanoTime()
 
+    // Tracked so stop() can unblock reads instead of waiting out the 30s timeout.
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+
     @Volatile
     var lastError: String? = null
         private set
@@ -60,13 +64,16 @@ class MiniHttpServer(
 
     private var pool: ThreadPoolExecutor? = null
 
+    @Synchronized
     fun start(): Boolean {
         if (running) return true
-        pool = ThreadPoolExecutor(
+        val newPool = ThreadPoolExecutor(
             2, 16, 30L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(64),
             { runnable -> Thread(runnable, "scrcpybar-http-${counter.incrementAndGet()}").apply { isDaemon = true } },
             ThreadPoolExecutor.AbortPolicy()
         )
+        newPool.allowCoreThreadTimeOut(true)
+        // Bind first, only then publish the live pool: a failed bind must not leak threads.
         val socket = try {
             ServerSocket().apply {
                 reuseAddress = true
@@ -74,14 +81,17 @@ class MiniHttpServer(
             }
         } catch (e: BindException) {
             lastError = "port $port is already in use"
+            newPool.shutdownNow()
             Log.w(TAG, "cannot bind port $port", e)
             return false
         } catch (e: IOException) {
             lastError = e.message ?: e.javaClass.simpleName
+            newPool.shutdownNow()
             Log.w(TAG, "cannot start server", e)
             return false
         }
 
+        pool = newPool
         serverSocket = socket
         running = true
         lastError = null
@@ -93,13 +103,19 @@ class MiniHttpServer(
         return true
     }
 
+    @Synchronized
     fun stop() {
         running = false
         runCatching { serverSocket?.close() }
+        for (s in activeSockets) {
+            runCatching { s.close() }
+        }
+        activeSockets.clear()
+        pool?.shutdownNow()
+        runCatching { acceptThread?.join(500) }
+        pool = null
         serverSocket = null
         acceptThread = null
-        pool?.shutdownNow()
-        pool = null
         Log.i(TAG, "server stopped")
     }
 
@@ -110,13 +126,22 @@ class MiniHttpServer(
             } catch (e: SocketException) {
                 break
             } catch (e: IOException) {
-                if (running) Log.w(TAG, "accept failed", e)
+                if (running) {
+                    Log.w(TAG, "accept failed", e)
+                    // Back off instead of busy-spinning one CPU core on a wedged socket.
+                    runCatching { Thread.sleep(100) }
+                }
                 continue
             }
+            activeSockets.add(client)
             try {
                 pool?.execute { serve(client) }
             } catch (e: RejectedExecutionException) {
+                activeSockets.remove(client)
                 runCatching { writeAndClose(client, HttpResponse.text(503, "server busy")) }
+            } catch (e: Throwable) {
+                activeSockets.remove(client)
+                runCatching { client.close() }
             }
         }
     }
@@ -155,6 +180,7 @@ class MiniHttpServer(
         } catch (e: IOException) {
             Log.d(TAG, "connection error: ${e.message}")
         } finally {
+            activeSockets.remove(socket)
             runCatching { socket.close() }
         }
     }
@@ -179,11 +205,12 @@ class MiniHttpServer(
         val requestLine = readAsciiLine(input) ?: throw EOFException("connection closed")
         if (requestLine.isEmpty()) throw EOFException("connection closed")
 
-        val parts = requestLine.split(' ')
-        if (parts.size < 2) throw HttpProtocolException(400, "malformed request line")
+        val parts = requestLine.trim().split(Regex("\\s+"))
+        if (parts.size != 3) throw HttpProtocolException(400, "malformed request line")
         val method = parts[0].uppercase(Locale.US)
         val target = parts[1]
-        val version = parts.getOrNull(2) ?: "HTTP/1.0"
+        val version = parts[2]
+        if (!version.startsWith("HTTP/")) throw HttpProtocolException(400, "malformed HTTP version")
 
         if (method !in SUPPORTED_METHODS) throw HttpProtocolException(501, "method $method is not supported")
 
@@ -243,19 +270,25 @@ class MiniHttpServer(
             val equals = pair.indexOf('=')
             val key = if (equals >= 0) pair.substring(0, equals) else pair
             val value = if (equals >= 0) pair.substring(equals + 1) else ""
-            result[urlDecode(key)] = urlDecode(value)
+            val decodedKey = urlDecode(key, plusAsSpace = true)
+            // First occurrence wins: a second key must not shadow the first.
+            if (!result.containsKey(decodedKey)) {
+                result[decodedKey] = urlDecode(value, plusAsSpace = true)
+            }
         }
         return result
     }
 
-    private fun urlDecode(value: String): String {
-        if (value.indexOf('%') < 0 && value.indexOf('+') < 0) return value
+    private fun urlDecode(value: String, plusAsSpace: Boolean): String {
+        if (value.indexOf('%') < 0 && (value.indexOf('+') < 0 || !plusAsSpace)) return value
         val bytes = ByteArrayOutputStream(value.length)
         var i = 0
         while (i < value.length) {
             val char = value[i]
             when {
-                char == '+' -> bytes.write(' '.code)
+                char == '+' && plusAsSpace -> {
+                    bytes.write(' '.code)
+                }
                 char == '%' && i + 2 < value.length -> {
                     val decoded = value.substring(i + 1, i + 3).toIntOrNull(16)
                     if (decoded != null) {
@@ -265,15 +298,27 @@ class MiniHttpServer(
                         bytes.write(char.code)
                     }
                 }
-                else -> bytes.write(char.toString().toByteArray(StandardCharsets.UTF_8))
+                else -> {
+                    // Write the whole code point so surrogate pairs survive intact.
+                    val cp = value.codePointAt(i)
+                    bytes.write(Character.toString(cp).toByteArray(StandardCharsets.UTF_8))
+                    i += Character.charCount(cp)
+                }
             }
             i++
         }
         return String(bytes.toByteArray(), StandardCharsets.UTF_8)
     }
 
-    private fun normalizePath(path: String): String =
-        if (path.length > 1 && path.endsWith('/')) path.dropLast(1) else path
+    private fun normalizePath(path: String): String {
+        // Decode %XX once so routing sees the same path the bridge asked for,
+        // then reject traversal segments and NUL bytes.
+        val decoded = urlDecode(path, plusAsSpace = false)
+        if (decoded.contains(0.toChar()) || decoded.split('/').contains("..")) {
+            throw HttpProtocolException(400, "invalid path")
+        }
+        return if (decoded.length > 1 && decoded.endsWith('/')) decoded.dropLast(1) else decoded
+    }
 
     private fun readFixedBody(input: InputStream, rawLength: String?): ByteArray {
         val length = rawLength?.trim()?.toIntOrNull()
@@ -281,7 +326,17 @@ class MiniHttpServer(
         if (length < 0) throw HttpProtocolException(400, "invalid Content-Length")
         if (length == 0) return ByteArray(0)
         if (length > MAX_BODY_BYTES) throw HttpProtocolException(413, "request body too large")
-        return readFully(input, length)
+        // Stream in 8K chunks instead of pre-allocating the whole body.
+        val body = ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        var remaining = length
+        while (remaining > 0) {
+            val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read < 0) throw EOFException("unexpected end of body")
+            body.write(buffer, 0, read)
+            remaining -= read
+        }
+        return body.toByteArray()
     }
 
     private fun readChunkedBody(input: InputStream): ByteArray {
@@ -291,10 +346,12 @@ class MiniHttpServer(
             val sizeText = sizeLine.substringBefore(';').trim()
             val size = sizeText.toIntOrNull(16) ?: throw HttpProtocolException(400, "invalid chunk size")
             if (size == 0) {
-                // consume trailers up to the terminating empty line
-                while (true) {
+                // consume trailers up to the terminating empty line, bounded
+                var lines = 0
+                while (lines < 100) {
                     val trailer = readAsciiLine(input) ?: break
                     if (trailer.isEmpty()) break
+                    lines++
                 }
                 return body.toByteArray()
             }
@@ -347,9 +404,8 @@ class MiniHttpServer(
         head.append("Content-Type: ").append(response.contentType).append("\r\n")
         head.append("Content-Length: ").append(response.body.size).append("\r\n")
         head.append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n")
-        head.append("Access-Control-Allow-Origin: *\r\n")
-        head.append("Access-Control-Allow-Headers: Authorization, Content-Type\r\n")
-        head.append("Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n")
+        // No CORS headers on purpose: the server is loopback-only and native
+        // clients (bridge via adb forward, widget) do not need a browser origin.
         for ((name, value) in response.headers) {
             head.append(name).append(": ").append(value).append("\r\n")
         }

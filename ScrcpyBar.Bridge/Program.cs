@@ -42,32 +42,90 @@ namespace ScrcpyBar.Bridge
                 return;
             }
 
-            var app = CreateApp(args);
-
-            if (consoleMode)
-            {
-                // Debug mode re-attaches the console it was launched from (start_bridge.bat).
-                AttachParentConsole();
-                app.Run();
-                return;
-            }
-
-            // Windowless mode: the app becomes a background service with a tray icon.
-            // The host runs on a thread-pool task, the WinForms message loop owns the main thread.
             try
             {
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
+                var app = CreateApp(args);
+
+                if (consoleMode)
+                {
+                    // Debug mode re-attaches the console it was launched from (start_bridge.bat).
+                    AttachParentConsole();
+                    app.Run();
+                    return;
+                }
+
+                // Windowless mode: the app becomes a background service with a tray icon.
+                // The host runs on a thread-pool task, the WinForms message loop owns the main thread.
+                try
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                }
+                catch
+                {
+                }
+
+                var hostStart = Task.Run(async () => await app.StartAsync());
+                SetupResources.ExtractAll();
+                Application.Run(new TrayApp(app, hostStart));
+            }
+            finally
+            {
+                try
+                {
+                    _instanceMutex?.ReleaseMutex();
+                }
+                catch
+                {
+                    // Another owner may have abandoned the mutex; releasing is best effort.
+                }
+
+                _instanceMutex?.Dispose();
+            }
+        }
+
+        // LAN-mode bearer token: protects the bridge API on the local network.
+        // Stored in %LOCALAPPDATA%\ScrcpyBar\lan.token (or SCRCPYBAR_LAN_TOKEN).
+        private static string LoadOrCreateLanToken()
+        {
+            string env = Environment.GetEnvironmentVariable("SCRCPYBAR_LAN_TOKEN") ?? "";
+            if (!string.IsNullOrWhiteSpace(env))
+            {
+                return env.Trim();
+            }
+
+            string tokenFile = Path.Combine(AppPaths.EnsureDataDir(), "lan.token");
+            try
+            {
+                if (File.Exists(tokenFile))
+                {
+                    string existing = File.ReadAllText(tokenFile).Trim();
+                    if (!string.IsNullOrWhiteSpace(existing))
+                    {
+                        return existing;
+                    }
+                }
+
+                string generated = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+                File.WriteAllText(tokenFile, generated);
+                return generated;
             }
             catch
             {
+                return "";
+            }
+        }
+
+        private static bool TokenMatches(string expected, string? provided)
+        {
+            if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(provided))
+            {
+                return false;
             }
 
-            var hostStart = Task.Run(async () => await app.StartAsync());
-            SetupResources.ExtractAll();
-            Application.Run(new TrayApp(app, hostStart));
-
-            _instanceMutex.ReleaseMutex();
+            byte[] a = System.Text.Encoding.UTF8.GetBytes(expected);
+            byte[] b = System.Text.Encoding.UTF8.GetBytes(provided);
+            return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(a, b);
         }
 
         private static WebApplication CreateApp(string[] args)
@@ -88,29 +146,26 @@ builder.Services.AddSingleton<AdbService>();
 builder.Services.AddSingleton<LyricsService>();
 builder.Services.AddHostedService<SmtcSyncService>();
 builder.Services.AddHostedService<LyricsWarmupService>();
-builder.Services.AddCors(options =>
-{
-    options.AddDefaultPolicy(policy =>
-    {
-        policy.AllowAnyOrigin()
-              .AllowAnyHeader()
-              .AllowAnyMethod();
-    });
-});
 
+            // Deliberately no CORS: the browser dashboard is same-origin and the
+            // widget is a native HttpClient. AllowAnyOrigin would let any website
+            // the user visits drive the phone through the user's browser.
             var app = builder.Build();
+
+            string lanToken = lanMode ? LoadOrCreateLanToken() : "";
 
             if (lanMode)
             {
                 app.Logger.LogInformation("LAN mode: dashboard available at:");
                 app.Logger.LogInformation("  http://127.0.0.1:39281  (this PC)");
+                app.Logger.LogInformation("  LAN token (phone/tablet needs it): {Token}", string.IsNullOrEmpty(lanToken) ? "(disabled - set SCRCPYBAR_LAN_TOKEN)" : lanToken);
                 try
                 {
                     foreach (var ip in System.Net.Dns.GetHostEntry(System.Net.Dns.GetHostName()).AddressList)
                     {
                         if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
                         {
-                            app.Logger.LogInformation("  http://" + ip + ":39281");
+                            app.Logger.LogInformation("  http://" + ip + ":39281/?token=" + lanToken);
                         }
                     }
                 }
@@ -120,7 +175,52 @@ builder.Services.AddCors(options =>
                 }
             }
 
-app.UseCors();
+// LAN mode: API calls from a non-loopback address must carry the bearer token
+// (Authorization: Bearer, X-ScrcpyBar-Token, or ?token=). The dashboard shell
+// at "/" is served without a token so the user can paste it once; JS then
+// sends it in a header (localStorage or ?token= in the URL).
+if (lanMode)
+{
+    app.Use(async (context, next) =>
+    {
+        string path = context.Request.Path.Value ?? "";
+        bool isDashboardShell = path == "/";
+        var remote = context.Connection.RemoteIpAddress;
+        bool isLoopback = remote == null || System.Net.IPAddress.IsLoopback(remote);
+        if (isLoopback || isDashboardShell)
+        {
+            await next();
+            return;
+        }
+
+        string? provided = null;
+        var auth = context.Request.Headers.Authorization.ToString();
+        if (!string.IsNullOrEmpty(auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            provided = auth["Bearer ".Length..].Trim();
+        }
+
+        if (string.IsNullOrEmpty(provided))
+        {
+            provided = context.Request.Headers["X-ScrcpyBar-Token"].ToString();
+        }
+
+        if (string.IsNullOrEmpty(provided) && context.Request.Query.TryGetValue("token", out var q))
+        {
+            provided = q.ToString();
+        }
+
+        if (!TokenMatches(lanToken, provided))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            await context.Response.WriteAsJsonAsync(new { ok = false, error = "LAN token required" });
+            return;
+        }
+
+        await next();
+    });
+}
+
 app.UseStaticFiles();
 
 // API Endpoints
@@ -130,68 +230,78 @@ app.MapGet("/api/track", async (AdbService adb) =>
     return Results.Ok(track);
 });
 
-app.MapPost("/api/play-pause", async (AdbService adb) =>
+app.MapPost("/api/play-pause", async (AdbService adb, HttpContext ctx) =>
 {
     await adb.PlayPauseAsync();
-    await Task.Delay(350);
+    await Task.Delay(350, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
 });
 
-app.MapPost("/api/like", async (bool? value, AdbService adb) =>
+app.MapPost("/api/like", async (bool? value, AdbService adb, HttpContext ctx) =>
 {
     bool want = value ?? !(await adb.GetNowPlayingAsync()).IsLiked.GetValueOrDefault(false);
     bool applied = await adb.LikeAsync(want);
-    await Task.Delay(350);
+    await Task.Delay(350, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(new { ok = applied, track });
 });
 
-app.MapPost("/api/next", async (AdbService adb) =>
+app.MapPost("/api/next", async (AdbService adb, HttpContext ctx) =>
 {
     await adb.NextTrackAsync();
-    await Task.Delay(250); // Small grace period for Android to update session
+    await Task.Delay(250, ctx.RequestAborted); // Small grace period for Android to update session
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
 });
 
-app.MapPost("/api/prev", async (AdbService adb) =>
+app.MapPost("/api/prev", async (AdbService adb, HttpContext ctx) =>
 {
     await adb.PreviousTrackAsync();
-    await Task.Delay(250);
+    await Task.Delay(250, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
 });
 
-app.MapPost("/api/seek", async (int? seconds, AdbService adb) =>
+app.MapPost("/api/seek", async (int? seconds, AdbService adb, HttpContext ctx) =>
 {
     int delta = Math.Clamp(seconds ?? 5, -300, 300);
     await adb.SeekRelativeAsync(delta);
-    await Task.Delay(250);
+    await Task.Delay(250, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
 });
 
-app.MapPost("/api/rewind", async (AdbService adb) =>
+app.MapPost("/api/rewind", async (AdbService adb, HttpContext ctx) =>
 {
     await adb.SeekRelativeAsync(-5);
-    await Task.Delay(250);
+    await Task.Delay(250, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
 });
 
-app.MapPost("/api/fast-forward", async (AdbService adb) =>
+app.MapPost("/api/fast-forward", async (AdbService adb, HttpContext ctx) =>
 {
     await adb.SeekRelativeAsync(5);
-    await Task.Delay(250);
+    await Task.Delay(250, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
 });
 
-app.MapPost("/api/seek-position", async (long positionMs, long durationMs, AdbService adb) =>
+app.MapPost("/api/seek-position", async (long positionMs, long durationMs, AdbService adb, HttpContext ctx) =>
 {
+    if (positionMs < 0 || durationMs < 0)
+    {
+        return Results.BadRequest(new { ok = false, error = "positionMs/durationMs must be >= 0" });
+    }
+
+    if (durationMs > 0)
+    {
+        positionMs = Math.Clamp(positionMs, 0, durationMs);
+    }
+
     bool applied = await adb.SeekToPositionAsync(positionMs, durationMs);
-    await Task.Delay(250);
+    await Task.Delay(250, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(new { ok = applied, track });
 });
@@ -199,7 +309,7 @@ app.MapPost("/api/seek-position", async (long positionMs, long durationMs, AdbSe
 app.MapGet("/api/cover", async (AdbService adb) =>
 {
     var track = await adb.GetNowPlayingAsync();
-    if (!track.HasTrack || string.IsNullOrWhiteSpace(track.AlbumArtPath) || !File.Exists(track.AlbumArtPath))
+    if (!track.HasTrack || string.IsNullOrWhiteSpace(track.AlbumArtPath))
     {
         return Results.NotFound();
     }
@@ -207,7 +317,20 @@ app.MapGet("/api/cover", async (AdbService adb) =>
     string contentType = Path.GetExtension(track.AlbumArtPath).Equals(".png", StringComparison.OrdinalIgnoreCase)
         ? "image/png"
         : "image/jpeg";
-    return Results.File(track.AlbumArtPath, contentType);
+    try
+    {
+        // Open directly: no File.Exists -> File() TOCTOU window.
+        var stream = new FileStream(track.AlbumArtPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return Results.Stream(stream, contentType);
+    }
+    catch (FileNotFoundException)
+    {
+        return Results.NotFound();
+    }
+    catch (DirectoryNotFoundException)
+    {
+        return Results.NotFound();
+    }
 });
 
 app.MapGet("/manifest.webmanifest", () => Results.Json(new
@@ -270,28 +393,33 @@ app.MapGet("/api/lyrics", async (AdbService adb, LyricsService lyrics, bool? ref
     });
 });
 
-app.MapPost("/api/vol-up", async (AdbService adb) =>
+app.MapPost("/api/vol-up", async (AdbService adb, HttpContext ctx) =>
 {
     await adb.VolumeUpAsync();
-    await Task.Delay(100);
+    await Task.Delay(100, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
 });
 
-app.MapPost("/api/vol-down", async (AdbService adb) =>
+app.MapPost("/api/vol-down", async (AdbService adb, HttpContext ctx) =>
 {
     await adb.VolumeDownAsync();
-    await Task.Delay(100);
+    await Task.Delay(100, ctx.RequestAborted);
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
 });
 
-app.MapPost("/api/volume", async (int? level, AdbService adb) =>
+app.MapPost("/api/volume", async (int? level, AdbService adb, HttpContext ctx) =>
 {
     if (level.HasValue)
     {
+        if (level.Value < 0 || level.Value > 15)
+        {
+            return Results.BadRequest(new { ok = false, error = "level must be 0..15" });
+        }
+
         await adb.SetVolumeAsync(level.Value);
-        await Task.Delay(100);
+        await Task.Delay(100, ctx.RequestAborted);
     }
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
@@ -310,16 +438,23 @@ return app;
     {
         lock (_icons)
         {
-            if (!_icons.TryGetValue(size, out var png))
+            if (_icons.TryGetValue(size, out var png))
             {
-                png = RenderIcon(size);
-                if (png == null)
-                {
-                    return Results.NotFound();
-                }
-                _icons[size] = png;
+                return Results.Bytes(png, "image/png");
             }
-            return Results.File(png, "image/png");
+        }
+
+        // Render outside the lock: GDI work must not block other icon requests.
+        byte[]? rendered = RenderIcon(size);
+        if (rendered == null)
+        {
+            return Results.NotFound();
+        }
+
+        lock (_icons)
+        {
+            _icons[size] = rendered;
+            return Results.Bytes(rendered, "image/png");
         }
     }
 
@@ -447,6 +582,14 @@ body { background: var(--bg); background-image: radial-gradient(120px 120px at 1
 <script>
 let isPlaying = false, isLiked = null, posMs = 0, durMs = 0, stampMs = 0, coverKey = '';
 let lyrLines = [], lyrKey = '', lyrIdx = -1, lyrFollow = true, lyrAutoTarget = -1, lyrLastTop = -1, lyrAbort = null, lyrLoadingAt = 0, lyrRu = false;
+const LAN_TOKEN = (() => {
+    try {
+        const urlToken = new URLSearchParams(location.search).get('token');
+        if (urlToken) { localStorage.setItem('scrcpybarToken', urlToken); return urlToken; }
+        return localStorage.getItem('scrcpybarToken') || '';
+    } catch (e) { return ''; }
+})();
+const H = LAN_TOKEN ? { 'X-ScrcpyBar-Token': LAN_TOKEN } : {};
 try { if (localStorage.getItem('lyrRu') === '1') lyrRu = true; } catch (e) {}
 function toggleRuLyric() {
     lyrRu = !lyrRu;
@@ -509,7 +652,7 @@ async function loadLyrics() {
     lyrAbort = new AbortController();
     lyrLoadingAt = Date.now();
     try {
-        const res = await fetch('/api/lyrics' + (lyrRu ? '?lang=ru' : ''), { signal: lyrAbort.signal });
+        const res = await fetch('/api/lyrics' + (lyrRu ? '?lang=ru' : ''), { signal: lyrAbort.signal, headers: H });
         if (!res.ok) throw 0;
         const d = await res.json();
         $('lyrSrc').innerText = d.source ? '· ' + d.source : '';
@@ -548,13 +691,13 @@ async function loadLyrics() {
 }
 const $ = id => document.getElementById(id);
 window.__lyrState = () => ({ idx: lyrIdx, follow: lyrFollow, lines: lyrLines.length });
-$('dashVer').innerText = 'v1.1.1e';
+$('dashVer').innerText = 'v1.0.0';
 const fmt = ms => { if (!ms || ms < 0) ms = 0; const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const curPos = () => posMs + (isPlaying ? Date.now() - stampMs : 0);
 async function updateTrack() {
     try {
-        const res = await fetch('/api/track');
-        if (!res.ok) throw 0;
+        const res = await fetch('/api/track', { headers: H });
+        if (!res.ok) { const err = new Error('http'); err.status = res.status; throw err; }
         applyData(await res.json());
         // Self-heal: if a lookup hung or died while the page stayed open, retry.
         if (lyrLines.length === 0 && !$('lyrBox').querySelector('.lyr-line,.lyr-plain')
@@ -562,6 +705,10 @@ async function updateTrack() {
     } catch (e) {
         $('statusDot').className = 'dot';
         $('statusText').innerText = 'офлайн';
+        if (e && e.status === 401) {
+            const t = prompt('LAN mode: введи токен моста (из %LOCALAPPDATA%\\ScrcpyBar\\lan.token или бридж-лога):');
+            if (t) { try { localStorage.setItem('scrcpybarToken', t); location.reload(); } catch (err) {} }
+        }
     }
 }
 function applyData(d) {
@@ -647,13 +794,13 @@ function paintProg() {
 }
 async function control(action) {
     try {
-        const res = await fetch('/api/' + action, { method: 'POST' });
+        const res = await fetch('/api/' + action, { method: 'POST', headers: H });
         if (res.ok) applyData(await res.json());
     } catch (e) { /* offline */ }
 }
 async function toggleLike() {
     try {
-        const res = await fetch('/api/like', { method: 'POST' });
+        const res = await fetch('/api/like', { method: 'POST', headers: H });
         if (res.ok) { const d = await res.json(); applyData(d.track || d); }
     } catch (e) { /* offline */ }
 }
@@ -662,7 +809,7 @@ $('progBar').addEventListener('click', async e => {
     const r = $('progBar').getBoundingClientRect();
     const target = Math.floor(durMs * Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)));
     try {
-        const res = await fetch('/api/seek-position?positionMs=' + target + '&durationMs=' + durMs, { method: 'POST' });
+        const res = await fetch('/api/seek-position?positionMs=' + target + '&durationMs=' + durMs, { method: 'POST', headers: H });
         if (res.ok) { const d = await res.json(); if (d.track) applyData(d.track); }
     } catch (err) { /* offline */ }
 });
@@ -671,7 +818,7 @@ $('volSlider').addEventListener('input', e => {
     $('volLevel').innerText = e.target.value;
     clearTimeout(volTimer);
     volTimer = setTimeout(async () => {
-        try { await fetch('/api/volume?level=' + e.target.value, { method: 'POST' }); } catch (err) { /* offline */ }
+        try { await fetch('/api/volume?level=' + e.target.value, { method: 'POST', headers: H }); } catch (err) { /* offline */ }
     }, 300);
 });
 document.addEventListener('keydown', e => {

@@ -38,15 +38,23 @@ class MediaApiService : Service() {
         prefs = Prefs.get(this)
     }
 
+    @Volatile
+    private var stopped = false
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopEverything()
                 return START_NOT_STICKY
             }
-            else -> startEverything()
+            else -> {
+                stopped = false
+                startEverything()
+            }
         }
-        return START_STICKY
+        // NOT_STICKY: START_STICKY would silently resurrect the server after an
+        // OOM kill even when the user disabled auto-start.
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -93,21 +101,31 @@ class MediaApiService : Service() {
     }
 
     private fun scheduleBindRetry() {
+        // Replace any pending retry before scheduling so restarts do not stack
+        // parallel retry chains that outlive a stop.
+        bindRetry?.let { mainHandler.removeCallbacks(it) }
+        bindRetry = null
         var attempt = 0
         val retry = object : Runnable {
             override fun run() {
                 // A stopped service must stay stopped: without this guard a pending retry
                 // would resurrect the server after the user pressed "stop" in the notification.
-                if (server == null) return
-                if (server?.isRunning == true) return
+                if (stopped) return
+                if (server?.isRunning == true) {
+                    bindRetry = null
+                    return
+                }
                 attempt++
                 if (attempt > BIND_RETRY_LIMIT) {
                     Log.e(TAG, "api gave up after $attempt bind attempts")
+                    bindRetry = null
                     return
                 }
                 startEverything()
-                if (server?.isRunning != true) {
+                if (server?.isRunning != true && !stopped) {
                     mainHandler.postDelayed(this, BIND_RETRY_DELAY_MS)
+                } else {
+                    bindRetry = null
                 }
             }
         }
@@ -116,6 +134,7 @@ class MediaApiService : Service() {
     }
 
     private fun stopEverything() {
+        stopped = true
         bindRetry?.let { mainHandler.removeCallbacks(it) }
         bindRetry = null
         server?.stop()

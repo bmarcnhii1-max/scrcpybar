@@ -97,9 +97,13 @@ class MainActivity : AppCompatActivity() {
         binding.portInputLayout.error = null
         prefs.port = value
         MediaApiService.stop(this)
-        MediaApiService.start(this)
+        // stop is asynchronous: start again only after the socket is gone,
+        // otherwise the new service still binds the old port.
+        binding.rootLayout.postDelayed({
+            MediaApiService.start(this)
+            render()
+        }, 600L)
         toast(getString(R.string.toast_port_saved, value))
-        render()
     }
 
     private fun toggleServer() {
@@ -134,7 +138,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun copyToken() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("ScrcpyBar token", prefs.token))
+        clipboard.setPrimaryClip(ClipData.newPlainText("ScrcpyBar token", prefs.ensureToken()))
         toast(getString(R.string.toast_token_copied))
     }
 
@@ -145,9 +149,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun control(action: String) {
-        val result = repository.control(ControlAction(action, null))
-        if (result is ControlResult.Failure) toast(result.message)
-        render()
+        // MediaSession IPC blocks the caller: run it off the UI thread (ANR guard).
+        Thread {
+            val result = repository.control(ControlAction(action, null))
+            runOnUiThread {
+                if (result is ControlResult.Failure) toast(result.message)
+                render()
+            }
+        }.apply { isDaemon = true; start() }
     }
 
     private fun toast(message: String) {
@@ -162,7 +171,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.portInput.setTextIfChanged(port.toString())
         binding.authSwitch.isChecked = prefs.authEnabled
-        binding.tokenText.text = if (prefs.authEnabled) prefs.token else getString(R.string.token_disabled)
+        binding.tokenText.text = if (prefs.authEnabled) prefs.ensureToken() else getString(R.string.token_disabled)
 
         binding.serverStatusChip.setText(if (running) R.string.status_running else R.string.status_stopped)
         binding.serverStatusChip.chipBackgroundColor =
@@ -201,7 +210,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderNowPlaying() {
-        val snapshot = repository.snapshot()
+        // snapshot() does cross-process IPC; fetch it off-thread, render on UI.
+        val threadName = "scrcpybar-render"
+        if (renderThreadBusy) return
+        renderThreadBusy = true
+        Thread {
+            val snapshot = repository.snapshot()
+            runOnUiThread {
+                renderThreadBusy = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                paintNowPlaying(snapshot)
+            }
+        }.apply {
+            name = threadName
+            isDaemon = true
+            start()
+        }
+    }
+
+    @Volatile
+    private var renderThreadBusy = false
+
+    private fun paintNowPlaying(snapshot: com.scrcpybar.companion.media.MediaSnapshot?) {
         if (snapshot == null) {
             binding.nowPlayingText.setText(R.string.now_playing_empty)
             binding.playPauseButton.setText(R.string.action_play)

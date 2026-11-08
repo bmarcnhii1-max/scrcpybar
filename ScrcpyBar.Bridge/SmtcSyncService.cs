@@ -16,9 +16,11 @@ public class SmtcSyncService : IHostedService
 {
     private readonly AdbService _adb;
     private readonly ILogger<SmtcSyncService> _logger;
+    private readonly object _stateGate = new();
     private MediaPlayer? _player;
     private SystemMediaTransportControls? _smtc;
     private CancellationTokenSource? _cts;
+    private Task? _pollingTask;
     private string _lastArtPath = "";
 
     public SmtcSyncService(AdbService adb, ILogger<SmtcSyncService> logger)
@@ -34,8 +36,6 @@ public class SmtcSyncService : IHostedService
             _player = new MediaPlayer();
             _player.CommandManager.IsEnabled = false;
 
-            // Load silent audio loop to register this player with Windows Audio Service and SMTC.
-            // The wav ships inside the exe; on first run it is unpacked into the data dir.
             var silencePath = ResolveSilencePath();
             if (silencePath.Length > 0)
             {
@@ -51,75 +51,11 @@ public class SmtcSyncService : IHostedService
             _smtc.IsNextEnabled = true;
             _smtc.IsPreviousEnabled = true;
 
-            _smtc.ButtonPressed += async (sender, args) =>
-            {
-                try
-                {
-                    _logger.LogInformation("SMTC Button pressed: {Button}", args.Button);
-                    switch (args.Button)
-                    {
-                        case SystemMediaTransportControlsButton.Play:
-                        case SystemMediaTransportControlsButton.Pause:
-                            await _adb.PlayPauseAsync();
-                            break;
-                        case SystemMediaTransportControlsButton.Next:
-                            await _adb.NextTrackAsync();
-                            break;
-                        case SystemMediaTransportControlsButton.Previous:
-                            await _adb.PreviousTrackAsync();
-                            break;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning("Error handling SMTC button: {Msg}", ex.Message);
-                }
-            };
-
-            _smtc.PlaybackPositionChangeRequested += async (sender, args) =>
-            {
-                try
-                {
-                    var track = await _adb.GetNowPlayingAsync(forceRefresh: true);
-                    long positionMs = (long)Math.Max(0, args.RequestedPlaybackPosition.TotalMilliseconds);
-                    long durationMs = track.DurationMs;
-                    bool applied = false;
-
-                    if (durationMs > 0)
-                    {
-                        applied = await _adb.SeekToPositionAsync(positionMs, durationMs);
-                        if (!applied)
-                        {
-                            await Task.Delay(250);
-                            applied = await _adb.SeekToPositionAsync(positionMs, durationMs);
-                        }
-                    }
-
-                    var seekLogPath = Path.Combine(AppPaths.EnsureDataDir(), "smtc_seek.log");
-                    // Rotate: this diagnostics log is append-only and would grow forever.
-                    try
-                    {
-                        var seekLog = new FileInfo(seekLogPath);
-                        if (seekLog.Exists && seekLog.Length > 1_000_000)
-                        {
-                            seekLog.Delete();
-                        }
-                    }
-                    catch
-                    {
-                    }
-                    File.AppendAllText(
-                        seekLogPath,
-                        $"{DateTime.Now:O} requested={positionMs} current={track.PositionMs} duration={durationMs} applied={applied}{Environment.NewLine}");
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning("Error handling SMTC seek: {Msg}", ex.Message);
-                }
-            };
+            _smtc.ButtonPressed += (sender, args) => _ = HandleButtonPressedAsync(args);
+            _smtc.PlaybackPositionChangeRequested += (sender, args) => _ = HandleSeekAsync(args);
 
             _cts = new CancellationTokenSource();
-            _ = Task.Run(() => PollingLoopAsync(_cts.Token));
+            _pollingTask = PollingLoopAsync(_cts.Token);
             _logger.LogInformation("Windows Media Controls (SMTC) bridge initialized successfully!");
         }
         catch (Exception ex)
@@ -128,6 +64,84 @@ public class SmtcSyncService : IHostedService
         }
 
         return Task.CompletedTask;
+    }
+
+    private async Task HandleButtonPressedAsync(SystemMediaTransportControlsButtonPressedEventArgs args)
+    {
+        try
+        {
+            _logger.LogInformation("SMTC Button pressed: {Button}", args.Button);
+            switch (args.Button)
+            {
+                case SystemMediaTransportControlsButton.Play:
+                case SystemMediaTransportControlsButton.Pause:
+                    await _adb.PlayPauseAsync();
+                    break;
+                case SystemMediaTransportControlsButton.Next:
+                    await _adb.NextTrackAsync();
+                    break;
+                case SystemMediaTransportControlsButton.Previous:
+                    await _adb.PreviousTrackAsync();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Error handling SMTC button: {Msg}", ex.Message);
+        }
+    }
+
+    private async Task HandleSeekAsync(PlaybackPositionChangeRequestedEventArgs args)
+    {
+        try
+        {
+            var track = await _adb.GetNowPlayingAsync(forceRefresh: true);
+            long positionMs = (long)Math.Max(0, args.RequestedPlaybackPosition.TotalMilliseconds);
+            long durationMs = track.DurationMs;
+            bool applied = false;
+
+            if (durationMs > 0)
+            {
+                applied = await _adb.SeekToPositionAsync(positionMs, durationMs);
+                if (!applied)
+                {
+                    await Task.Delay(250);
+                    applied = await _adb.SeekToPositionAsync(positionMs, durationMs);
+                }
+            }
+
+            AppendSeekLog(positionMs, track.PositionMs, durationMs, applied);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Error handling SMTC seek: {Msg}", ex.Message);
+        }
+    }
+
+    private static readonly object SeekLogGate = new();
+
+    // Serialize the size check + append so concurrent seeks cannot both pass
+    // the rotate check and grow the log past its cap.
+    private void AppendSeekLog(long positionMs, long currentMs, long durationMs, bool applied)
+    {
+        try
+        {
+            var seekLogPath = Path.Combine(AppPaths.EnsureDataDir(), "smtc_seek.log");
+            lock (SeekLogGate)
+            {
+                var seekLog = new FileInfo(seekLogPath);
+                if (seekLog.Exists && seekLog.Length > 1_000_000)
+                {
+                    seekLog.Delete();
+                }
+                File.AppendAllText(
+                    seekLogPath,
+                    $"{DateTime.Now:O} requested={positionMs} current={currentMs} duration={durationMs} applied={applied}{Environment.NewLine}");
+            }
+        }
+        catch
+        {
+        }
     }
 
     private async Task PollingLoopAsync(CancellationToken ct)
@@ -141,7 +155,15 @@ public class SmtcSyncService : IHostedService
             try
             {
                 var track = await _adb.GetNowPlayingAsync();
-                if (_smtc != null && track.Connected)
+                SystemMediaTransportControls? smtc;
+                MediaPlayer? player;
+                lock (_stateGate)
+                {
+                    smtc = _smtc;
+                    player = _player;
+                }
+
+                if (smtc != null && player != null && track.Connected)
                 {
                     if (track.Title != lastTitle || track.Artist != lastArtist || track.IsPlaying != lastPlaying || track.AlbumArtPath != _lastArtPath)
                     {
@@ -149,7 +171,7 @@ public class SmtcSyncService : IHostedService
                         lastArtist = track.Artist;
                         lastPlaying = track.IsPlaying;
 
-                        var updater = _smtc.DisplayUpdater;
+                        var updater = smtc.DisplayUpdater;
                         updater.Type = MediaPlaybackType.Music;
                         updater.MusicProperties.Title = string.IsNullOrWhiteSpace(track.Title) ? "Scrcpy" : track.Title;
                         updater.MusicProperties.Artist = string.IsNullOrWhiteSpace(track.Artist) ? track.AppName : track.Artist;
@@ -171,14 +193,14 @@ public class SmtcSyncService : IHostedService
                         updater.Update();
                     }
 
-                    _smtc.PlaybackStatus = track.IsPlaying ? MediaPlaybackStatus.Playing : MediaPlaybackStatus.Paused;
+                    smtc.PlaybackStatus = track.IsPlaying ? MediaPlaybackStatus.Playing : MediaPlaybackStatus.Paused;
                     if (track.IsPlaying)
                     {
-                        _player?.Play();
+                        player.Play();
                     }
                     else
                     {
-                        _player?.Pause();
+                        player.Pause();
                     }
 
                     if (track.DurationMs > 0)
@@ -191,22 +213,58 @@ public class SmtcSyncService : IHostedService
                             MaxSeekTime = TimeSpan.FromMilliseconds(track.DurationMs),
                             Position = TimeSpan.FromMilliseconds(Math.Clamp(track.PositionMs, 0, track.DurationMs))
                         };
-                        _smtc.UpdateTimelineProperties(timeline);
+                        smtc.UpdateTimelineProperties(timeline);
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
             catch { }
 
-            await Task.Delay(1000, ct);
+            try
+            {
+                await Task.Delay(1000, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
         }
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         _cts?.Cancel();
-        _player?.Pause();
-        _player?.Dispose();
-        return Task.CompletedTask;
+
+        MediaPlayer? player;
+        lock (_stateGate)
+        {
+            _smtc = null;
+            player = _player;
+            _player = null;
+        }
+
+        player?.Pause();
+        try
+        {
+            player?.Dispose();
+        }
+        catch
+        {
+        }
+
+        if (_pollingTask != null)
+        {
+            try
+            {
+                await _pollingTask.WaitAsync(TimeSpan.FromSeconds(3), cancellationToken);
+            }
+            catch
+            {
+            }
+        }
     }
 
     /// <summary>

@@ -49,8 +49,9 @@ data class MediaSnapshot(
     fun capabilities(): List<String> = SUPPORTED_ACTIONS.filter { supports(it) }
 
     /**
-     * @param artworkUrl absolute URL of [MediaSnapshot.artworkUri] on the companion server,
-     *   already carrying the access token so that plain `<img>` consumers work.
+     * @param artworkUrl absolute URL of [MediaSnapshot.artworkUri] on the companion server.
+     *   The access token is deliberately not included (query strings leak into logs);
+     *   authenticated consumers must send the bearer header themselves.
      */
     fun toJson(artworkUrl: String?): JSONObject = JSONObject().apply {
         put("packageName", packageName)

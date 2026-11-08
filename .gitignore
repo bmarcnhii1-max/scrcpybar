@@ -6,7 +6,6 @@ AppPackages/
 *.suo
 *.cache
 *.pfx
-!ScrcpyBar.Widget/ScrcpyBar_TestCert.pfx
 .vs/
 
 ## Android / Gradle
@@ -19,6 +18,13 @@ local.properties
 captures/
 .externalNativeBuild
 .cxx
+
+## Secrets / keys — never commit (generate locally)
+*.keystore
+*.jks
+*.key
+ScrcpyBar.Widget/ScrcpyBar_TestCert.pfx
+lan.token
 
 ## Logs
 *.log

@@ -24,7 +24,7 @@ class Prefs private constructor(private val sp: SharedPreferences) {
         }
 
     var authEnabled: Boolean
-        get() = sp.getBoolean(KEY_AUTH_ENABLED, false)
+        get() = sp.getBoolean(KEY_AUTH_ENABLED, true)
         set(value) = sp.edit().putBoolean(KEY_AUTH_ENABLED, value).apply()
 
     var autoStartServer: Boolean
@@ -32,7 +32,12 @@ class Prefs private constructor(private val sp: SharedPreferences) {
         set(value) = sp.edit().putBoolean(KEY_AUTO_START, value).apply()
 
     val token: String
-        get() = existingToken() ?: regenerateToken()
+        get() = existingToken() ?: throw IllegalStateException("no token generated yet")
+
+    /** Generates lazily, at most once: only the user action may create a token, never a read. */
+    fun ensureToken(): String = synchronized(this) {
+        existingToken() ?: regenerateToken()
+    }
 
     fun existingToken(): String? = sp.getString(KEY_TOKEN, null)?.takeIf { it.isNotBlank() }
 

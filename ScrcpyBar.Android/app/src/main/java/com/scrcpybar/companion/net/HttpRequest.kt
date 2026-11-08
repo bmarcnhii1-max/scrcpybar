@@ -20,14 +20,14 @@ class HttpRequest(
 
     fun queryParam(name: String): String? = query[name]
 
-    /** Token from `Authorization: Bearer <token>` or, for `<img>` style consumers, `?token=`. */
+    /** Token from `Authorization: Bearer <token>` only. Query-string tokens leak into logs. */
     fun accessToken(): String? {
         header("authorization")?.let { value ->
             if (value.regionMatches(0, "Bearer ", 0, 7, ignoreCase = true)) {
                 return value.substring(7).trim().takeIf { it.isNotEmpty() }
             }
         }
-        return queryParam("token")
+        return null
     }
 }
 

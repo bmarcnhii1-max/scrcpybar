@@ -31,16 +31,20 @@ Check "lyrics payload received" ($null -ne $lyrics) "ok=$($lyrics.ok) source=$($
 if ($lyrics -and $lyrics.ok) {
     # The widget parses linesText as "timeMs<TAB>text" and splits on newlines.
     $parsed = @()
-    foreach ($raw in ($lyrics.linesText -split "`n")) {
+    foreach ($rawRaw in ($lyrics.linesText -split "`n")) {
+        $raw = $rawRaw.TrimEnd("`r")
         if ($raw.Length -eq 0) { continue }
         $tab = $raw.IndexOf("`t")
         if ($tab -le 0) { continue }
-        if (-not [int64]::TryParse($raw.Substring(0, $tab), [ref]$null)) { continue }
-        $parsed += [pscustomobject]@{ t = [int64]$raw.Substring(0, $tab); s = $raw.Substring($tab + 1) }
+        $ms = 0L
+        if (-not [int64]::TryParse($raw.Substring(0, $tab), [ref]$ms)) { continue }
+        $parsed += [pscustomobject]@{ t = $ms; s = $raw.Substring($tab + 1) }
     }
 
     Check "lines parsed like the widget does" ($parsed.Count -gt 0) "$($parsed.Count) lines"
-    Check "times are ascending" (($parsed | ForEach-Object { $_.t }) -join ',' -eq (($parsed | ForEach-Object { $_.t }) -join ',')) "first=$($parsed[0].t)ms last=$($parsed[-1].t)ms"
+    $times = @($parsed | ForEach-Object { $_.t })
+    $sortedTimes = @($times | Sort-Object)
+    Check "times are ascending" (($times -join ',') -eq ($sortedTimes -join ',')) "first=$($times[0])ms last=$($times[-1])ms"
     Check "text is not empty" (-not [string]::IsNullOrWhiteSpace($parsed[0].s)) "'$($parsed[0].s)'"
 
     # The karaoke sweep needs a current line at the current playback position.

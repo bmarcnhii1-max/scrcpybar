@@ -16,10 +16,11 @@
   </ItemGroup>
 
   <!-- First-run setup payload: built widget package and companion APK get embedded into
-       the single-file exe when the artifacts exist, so a fresh PC needs nothing else. -->
-  <ItemGroup Condition="Exists('..\ScrcpyBar.Widget\AppPackages\ScrcpyBar.Widget_1.0.0.0_x64_Test\ScrcpyBar.Widget_1.0.0.0_x64.msix')">
-    <EmbeddedResource Include="..\ScrcpyBar.Widget\AppPackages\ScrcpyBar.Widget_1.0.0.0_x64_Test\ScrcpyBar.Widget_1.0.0.0_x64.msix" LogicalName="widget.msix" />
-    <EmbeddedResource Include="..\ScrcpyBar.Widget\AppPackages\ScrcpyBar.Widget_1.0.0.0_x64_Test\ScrcpyBar.Widget_1.0.0.0_x64.cer" LogicalName="widget.cer" />
+       the single-file exe when the artifacts exist, so a fresh PC needs nothing else.
+       The version is wildcarded so a version bump cannot silently drop the payload. -->
+  <ItemGroup>
+    <EmbeddedResource Include="..\ScrcpyBar.Widget\AppPackages\ScrcpyBar.Widget_*_x64_Test\*.msix" LogicalName="widget.msix" />
+    <EmbeddedResource Include="..\ScrcpyBar.Widget\AppPackages\ScrcpyBar.Widget_*_x64_Test\*.cer" LogicalName="widget.cer" />
   </ItemGroup>
   <ItemGroup Condition="Exists('..\ScrcpyBar.Android\app\build\outputs\apk\debug\app-debug.apk')">
     <EmbeddedResource Include="..\ScrcpyBar.Android\app\build\outputs\apk\debug\app-debug.apk" LogicalName="companion.apk" />

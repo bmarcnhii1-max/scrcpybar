@@ -53,7 +53,9 @@ class MediaSnapshotTest {
         playbackState = PlaybackState.STATE_PLAYING,
         isPlaying = true,
         artworkUri = "content://media/external/audio/media/7",
-        updatedAtEpochMs = 1_700_000_000_000
+        updatedAtEpochMs = 1_700_000_000_000,
+        ratingType = android.media.Rating.RATING_HEART,
+        isLiked = false
     )
 
     @Test
