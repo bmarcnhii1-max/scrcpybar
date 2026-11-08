@@ -432,6 +432,7 @@ namespace ScrcpyBar.Widget
             }
 
             _lyricsKey = key;
+            _lyricsUnavailable = false;
             _lyrics.Clear();
             _karaokeText = "";
             _prevIndex = -1;
@@ -463,6 +464,7 @@ namespace ScrcpyBar.Widget
 
             _lyricsLoading = true;
             _lyricsLastAttemptUtc = DateTime.UtcNow;
+            _lyricsUnavailable = false;
             string requestedKey = _lyricsKey;
             try
             {
@@ -485,8 +487,15 @@ namespace ScrcpyBar.Widget
                 string payload = await GetUtf8StringAsync(_lyricsHttp, $"{BaseApi}/api/lyrics{query}");
                 if (!JsonObject.TryParse(payload, out JsonObject json))
                 {
-                    LyricsStatus.Text = "Слова недоступны";
-                    _lyricsUnavailable = true;
+                    if (requestedKey == _lyricsKey)
+                    {
+                        LyricsStatus.Text = "Слова недоступны";
+                        _lyricsUnavailable = true;
+                    }
+                    else
+                    {
+                        _lyricsFetchPending = true;
+                    }
                     return;
                 }
 
@@ -496,45 +505,54 @@ namespace ScrcpyBar.Widget
                 string plain = json.GetNamedString("plain", "");
                 string version = json.GetNamedString("version", "");
                 string source = json.GetNamedString("source", "lrclib");
-                _lyricsUnavailable = !found && !instrumental;
 
-            if (instrumental)
-            {
-                if (requestedKey == _lyricsKey)
+                if (instrumental)
                 {
-                    LyricsStatus.Text = "Инструментальная композиция";
-                    SetCurrentLine("");
+                    if (requestedKey == _lyricsKey)
+                    {
+                        LyricsStatus.Text = "Инструментальная композиция";
+                        SetCurrentLine("");
+                        _lyricsUnavailable = false;
+                    }
+                    else
+                    {
+                        _lyricsFetchPending = true;
+                    }
+                    return;
                 }
-                else
+
+                if (!found)
+                {
+                    if (requestedKey == _lyricsKey)
+                    {
+                        // Same track, genuinely nothing: clear the lines too, or the panel
+                        // keeps showing stale lyrics under a "not found" label.
+                        LyricsStatus.Text = "Слова не найдены";
+                        _lyrics.Clear();
+                        _karaokeText = "";
+                        _prevIndex = -1;
+                        _curIndex = -1;
+                        _nextIndex = -1;
+                        _lastLyricIndex = -2;
+                        SetCurrentLine("");
+                        LyricPrev.Text = "";
+                        LyricNext.Text = "";
+                        _lyricsUnavailable = !instrumental;
+                    }
+                    else
+                    {
+                        _lyricsFetchPending = true;
+                    }
+                    return;
+                }
+
+                if (requestedKey != _lyricsKey)
                 {
                     _lyricsFetchPending = true;
+                    return;
                 }
-                return;
-            }
 
-            if (!found)
-            {
-                if (requestedKey == _lyricsKey)
-                {
-                    // Same track, genuinely nothing: clear the lines too, or the panel
-                    // keeps showing stale lyrics under a "not found" label.
-                    LyricsStatus.Text = "Слова не найдены";
-                    _lyrics.Clear();
-                    _karaokeText = "";
-                    _prevIndex = -1;
-                    _curIndex = -1;
-                    _nextIndex = -1;
-                    _lastLyricIndex = -2;
-                    SetCurrentLine("");
-                    LyricPrev.Text = "";
-                    LyricNext.Text = "";
-                }
-                else
-                {
-                    _lyricsFetchPending = true;
-                }
-                return;
-            }
+                _lyricsUnavailable = false;
 
 
                 var parsed = new List<LyricLine>();
@@ -639,8 +657,15 @@ namespace ScrcpyBar.Widget
             }
             catch
             {
-                LyricsStatus.Text = "Слова недоступны";
-                _lyricsUnavailable = true;
+                if (requestedKey == _lyricsKey)
+                {
+                    LyricsStatus.Text = "Слова недоступны";
+                    _lyricsUnavailable = true;
+                }
+                else
+                {
+                    _lyricsFetchPending = true;
+                }
             }
             finally
             {

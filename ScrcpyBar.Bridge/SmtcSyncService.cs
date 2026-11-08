@@ -136,68 +136,78 @@ public class SmtcSyncService : IHostedService
         string lastArtist = "";
         bool? lastPlaying = null;
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            try
+            while (!ct.IsCancellationRequested)
             {
-                var track = await _adb.GetNowPlayingAsync();
-                if (_smtc != null && track.Connected)
+                try
                 {
-                    if (track.Title != lastTitle || track.Artist != lastArtist || track.IsPlaying != lastPlaying || track.AlbumArtPath != _lastArtPath)
+                    var track = await _adb.GetNowPlayingAsync();
+                    if (_smtc != null && track.Connected)
                     {
-                        lastTitle = track.Title;
-                        lastArtist = track.Artist;
-                        lastPlaying = track.IsPlaying;
-
-                        var updater = _smtc.DisplayUpdater;
-                        updater.Type = MediaPlaybackType.Music;
-                        updater.MusicProperties.Title = string.IsNullOrWhiteSpace(track.Title) ? "Scrcpy" : track.Title;
-                        updater.MusicProperties.Artist = string.IsNullOrWhiteSpace(track.Artist) ? track.AppName : track.Artist;
-                        updater.MusicProperties.AlbumArtist = track.AppName;
-                        updater.MusicProperties.AlbumTitle = track.Album;
-                        _lastArtPath = track.AlbumArtPath;
-                        if (!string.IsNullOrWhiteSpace(track.AlbumArtPath) && File.Exists(track.AlbumArtPath))
+                        if (track.Title != lastTitle || track.Artist != lastArtist || track.IsPlaying != lastPlaying || track.AlbumArtPath != _lastArtPath)
                         {
-                            try
+                            lastTitle = track.Title;
+                            lastArtist = track.Artist;
+                            lastPlaying = track.IsPlaying;
+
+                            var updater = _smtc.DisplayUpdater;
+                            updater.Type = MediaPlaybackType.Music;
+                            updater.MusicProperties.Title = string.IsNullOrWhiteSpace(track.Title) ? "Scrcpy" : track.Title;
+                            updater.MusicProperties.Artist = string.IsNullOrWhiteSpace(track.Artist) ? track.AppName : track.Artist;
+                            updater.MusicProperties.AlbumArtist = track.AppName;
+                            updater.MusicProperties.AlbumTitle = track.Album;
+                            _lastArtPath = track.AlbumArtPath;
+                            if (!string.IsNullOrWhiteSpace(track.AlbumArtPath) && File.Exists(track.AlbumArtPath))
                             {
-                                var artFile = await StorageFile.GetFileFromPathAsync(track.AlbumArtPath);
-                                updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(artFile);
+                                try
+                                {
+                                    var artFile = await StorageFile.GetFileFromPathAsync(track.AlbumArtPath);
+                                    updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(artFile);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger.LogWarning("SMTC thumbnail failed: {Msg}", ex.Message);
+                                }
                             }
-                            catch (Exception ex)
-                            {
-                                _logger.LogWarning("SMTC thumbnail failed: {Msg}", ex.Message);
-                            }
+                            updater.Update();
                         }
-                        updater.Update();
-                    }
 
-                    _smtc.PlaybackStatus = track.IsPlaying ? MediaPlaybackStatus.Playing : MediaPlaybackStatus.Paused;
-                    if (track.IsPlaying)
-                    {
-                        _player?.Play();
-                    }
-                    else
-                    {
-                        _player?.Pause();
-                    }
-
-                    if (track.DurationMs > 0)
-                    {
-                        var timeline = new SystemMediaTransportControlsTimelineProperties
+                        _smtc.PlaybackStatus = track.IsPlaying ? MediaPlaybackStatus.Playing : MediaPlaybackStatus.Paused;
+                        if (track.IsPlaying)
                         {
-                            StartTime = TimeSpan.Zero,
-                            EndTime = TimeSpan.FromMilliseconds(track.DurationMs),
-                            MinSeekTime = TimeSpan.Zero,
-                            MaxSeekTime = TimeSpan.FromMilliseconds(track.DurationMs),
-                            Position = TimeSpan.FromMilliseconds(Math.Clamp(track.PositionMs, 0, track.DurationMs))
-                        };
-                        _smtc.UpdateTimelineProperties(timeline);
+                            _player?.Play();
+                        }
+                        else
+                        {
+                            _player?.Pause();
+                        }
+
+                        if (track.DurationMs > 0)
+                        {
+                            var timeline = new SystemMediaTransportControlsTimelineProperties
+                            {
+                                StartTime = TimeSpan.Zero,
+                                EndTime = TimeSpan.FromMilliseconds(track.DurationMs),
+                                MinSeekTime = TimeSpan.Zero,
+                                MaxSeekTime = TimeSpan.FromMilliseconds(track.DurationMs),
+                                Position = TimeSpan.FromMilliseconds(Math.Clamp(track.PositionMs, 0, track.DurationMs))
+                            };
+                            _smtc.UpdateTimelineProperties(timeline);
+                        }
                     }
                 }
-            }
-            catch { }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch { }
 
-            await Task.Delay(1000, ct);
+                await Task.Delay(1000, ct);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
         }
     }
 

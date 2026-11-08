@@ -21,7 +21,6 @@ public class LyricsWarmupService : BackgroundService
     private readonly LyricsService _lyrics;
     private readonly ILogger<LyricsWarmupService> _logger;
     private string _lastKey = "";
-    private DateTime _lastRetryAt = DateTime.MinValue;
 
     public LyricsWarmupService(AdbService adb, LyricsService lyrics, ILogger<LyricsWarmupService> logger)
     {
@@ -36,7 +35,11 @@ public class LyricsWarmupService : BackgroundService
         {
             try
             {
-                await WarmAsync();
+                await WarmAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {
@@ -54,7 +57,7 @@ public class LyricsWarmupService : BackgroundService
         }
     }
 
-    private async Task WarmAsync()
+    private async Task WarmAsync(CancellationToken ct)
     {
         var track = await _adb.GetNowPlayingAsync();
         if (!track.HasTrack || string.IsNullOrWhiteSpace(track.Title))
@@ -76,29 +79,39 @@ public class LyricsWarmupService : BackgroundService
         // every couple of minutes until it resolves.
         if (!result.Found && result.Source == "unavailable")
         {
-            _ = RetryUntilFoundAsync(key);
+            _ = RetryUntilFoundAsync(key, ct);
         }
     }
 
-    private async Task RetryUntilFoundAsync(string key)
+    private async Task RetryUntilFoundAsync(string key, CancellationToken ct)
     {
-        while (key == _lastKey)
+        try
         {
-            await Task.Delay(TimeSpan.FromMinutes(2));
-            if (key != _lastKey)
+            while (key == _lastKey && !ct.IsCancellationRequested)
             {
-                return;
+                await Task.Delay(TimeSpan.FromMinutes(2), ct);
+                if (key != _lastKey || ct.IsCancellationRequested)
+                {
+                    return;
+                }
+                var fresh = await _adb.GetNowPlayingAsync();
+                if (!fresh.HasTrack)
+                {
+                    return;
+                }
+                var result = await _lyrics.GetAsync(fresh.Title, fresh.Artist, fresh.DurationMs, forceRefresh: true);
+                if (result.Found)
+                {
+                    return;
+                }
             }
-            var fresh = await _adb.GetNowPlayingAsync();
-            if (!fresh.HasTrack)
-            {
-                return;
-            }
-            var result = await _lyrics.GetAsync(fresh.Title, fresh.Artist, fresh.DurationMs, forceRefresh: true);
-            if (result.Found)
-            {
-                return;
-            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Lyrics warmup retry failed: {Message}", ex.Message);
         }
     }
 }

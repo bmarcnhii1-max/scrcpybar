@@ -47,7 +47,8 @@ public class LyricsService
 
     private readonly HttpClient _http;
     private readonly ILogger<LyricsService> _logger;
-    private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly SemaphoreSlim _fetchLock = new(1, 1);
+    private readonly object _cacheLock = new();
     private readonly Dictionary<string, CachedLyrics> _memory = new(StringComparer.Ordinal);
 
     /// <summary>Per-provider throttle state: one API being busy must not mute the other.</summary>
@@ -120,7 +121,10 @@ public class LyricsService
         if (bundled != null)
         {
             var timed = WithEstimatedTiming(bundled, durationMs > 0 ? (int)(durationMs / 1000) : 0);
-            _memory[BuildKey(rawArtist, rawTitle, durationMs)] = new CachedLyrics(timed, DateTime.UtcNow);
+            lock (_cacheLock)
+            {
+                _memory[BuildKey(rawArtist, rawTitle, durationMs)] = new CachedLyrics(timed, DateTime.UtcNow);
+            }
             return timed;
         }
 
@@ -130,28 +134,49 @@ public class LyricsService
 
         // A failed lookup (throttle, network noise) may be retried after a while instead of
         // being stuck for as long as the track keeps playing.
-        if (!forceRefresh && _lastAttemptAt.TryGetValue(key, out var lastAttempt) &&
-            DateTime.UtcNow - lastAttempt < FailedRetryInterval)
+        if (!forceRefresh)
         {
-            if (_memory.TryGetValue(key, out var prior))
+            DateTime lastAttempt;
+            lock (_cacheLock)
             {
-                if (prior.Result.Found || DateTime.UtcNow - prior.CachedAt < NegativeTtl)
+                _lastAttemptAt.TryGetValue(key, out lastAttempt);
+            }
+            if (lastAttempt != default && DateTime.UtcNow - lastAttempt < FailedRetryInterval)
+            {
+                CachedLyrics? prior = null;
+                lock (_cacheLock)
                 {
-                    return prior.Result;
+                    _memory.TryGetValue(key, out prior);
+                }
+                if (prior != null)
+                {
+                    if (prior.Result.Found || DateTime.UtcNow - prior.CachedAt < NegativeTtl)
+                    {
+                        return prior.Result;
+                    }
+                }
+                return new LyricsResult(false, false, "", new List<LyricLine>(), "unavailable");
+            }
+        }
+        lock (_cacheLock)
+        {
+            _lastAttemptAt[key] = DateTime.UtcNow;
+        }
+
+        if (!forceRefresh)
+        {
+            lock (_cacheLock)
+            {
+                if (_memory.TryGetValue(key, out var cached))
+                {
+                    if (!IsStalePlainCache(cached.Result) &&
+                        (cached.Result.Found || DateTime.UtcNow - cached.CachedAt < NegativeTtl))
+                    {
+                        return cached.Result;
+                    }
+                    _memory.Remove(key);
                 }
             }
-            return new LyricsResult(false, false, "", new List<LyricLine>(), "unavailable");
-        }
-        _lastAttemptAt[key] = DateTime.UtcNow;
-
-        if (!forceRefresh && _memory.TryGetValue(key, out var cached))
-        {
-            if (!IsStalePlainCache(cached.Result) &&
-                (cached.Result.Found || DateTime.UtcNow - cached.CachedAt < NegativeTtl))
-            {
-                return cached.Result;
-            }
-            _memory.Remove(key);
         }
 
         string cachePath = CachePath(key);
@@ -163,7 +188,10 @@ public class LyricsService
                 var result = ParseCached(raw, key);
                 if (!IsStalePlainCache(result) && result.Found)
                 {
-                    _memory[key] = new CachedLyrics(result, DateTime.UtcNow);
+                    lock (_cacheLock)
+                    {
+                        _memory[key] = new CachedLyrics(result, DateTime.UtcNow);
+                    }
                     return result;
                 }
             }
@@ -173,17 +201,23 @@ public class LyricsService
             }
         }
 
-        await _lock.WaitAsync();
+        await _fetchLock.WaitAsync();
         try
         {
-            if (!forceRefresh && _memory.TryGetValue(key, out var afterLock))
+            if (!forceRefresh)
             {
-                if (!IsStalePlainCache(afterLock.Result) &&
-                    (afterLock.Result.Found || DateTime.UtcNow - afterLock.CachedAt < NegativeTtl))
+                lock (_cacheLock)
                 {
-                    return afterLock.Result;
+                    if (_memory.TryGetValue(key, out var afterLock))
+                    {
+                        if (!IsStalePlainCache(afterLock.Result) &&
+                            (afterLock.Result.Found || DateTime.UtcNow - afterLock.CachedAt < NegativeTtl))
+                        {
+                            return afterLock.Result;
+                        }
+                        _memory.Remove(key);
+                    }
                 }
-                _memory.Remove(key);
             }
 
             var fetched = await FetchAsync(rawTitle, rawArtist, cleanTitle, cleanArtist, durationMs);
@@ -192,19 +226,22 @@ public class LyricsService
             // widget have to retry once the pause expires.
             if (fetched.Source != "unavailable")
             {
-                if (_memory.Count > 500)
+                lock (_cacheLock)
                 {
-                    // Drop the negative entries first: found lyrics are cheap to re-read from disk.
-                    foreach (var stale in _memory.Where(kv => !kv.Value.Result.Found).Select(kv => kv.Key).ToList())
-                    {
-                        _memory.Remove(stale);
-                    }
                     if (_memory.Count > 500)
                     {
-                        _memory.Clear();
+                        // Drop the negative entries first: found lyrics are cheap to re-read from disk.
+                        foreach (var stale in _memory.Where(kv => !kv.Value.Result.Found).Select(kv => kv.Key).ToList())
+                        {
+                            _memory.Remove(stale);
+                        }
+                        if (_memory.Count > 500)
+                        {
+                            _memory.Clear();
+                        }
                     }
+                    _memory[key] = new CachedLyrics(fetched, DateTime.UtcNow);
                 }
-                _memory[key] = new CachedLyrics(fetched, DateTime.UtcNow);
             }
 
             if (fetched.Found)
@@ -224,7 +261,7 @@ public class LyricsService
         }
         finally
         {
-            _lock.Release();
+            _fetchLock.Release();
         }
     }
 
@@ -258,9 +295,15 @@ public class LyricsService
         }
 
         string tkey = "ru|" + BuildKey(rawArtist, rawTitle, durationMs);
-        if (!forceRefresh && _memory.TryGetValue(tkey, out var cached) && cached.Result.Found)
+        if (!forceRefresh)
         {
-            return cached.Result;
+            lock (_cacheLock)
+            {
+                if (_memory.TryGetValue(tkey, out var cached) && cached.Result.Found)
+                {
+                    return cached.Result;
+                }
+            }
         }
 
         string tpath = CachePath(tkey);
@@ -271,7 +314,10 @@ public class LyricsService
                 var disk = ParseCached(await File.ReadAllTextAsync(tpath), tkey);
                 if (disk.Found)
                 {
-                    _memory[tkey] = new CachedLyrics(disk, DateTime.UtcNow);
+                    lock (_cacheLock)
+                    {
+                        _memory[tkey] = new CachedLyrics(disk, DateTime.UtcNow);
+                    }
                     return disk;
                 }
             }
@@ -296,7 +342,10 @@ public class LyricsService
                 Words = new List<LyricWord>()
             }).ToList()
         };
-        _memory[tkey] = new CachedLyrics(result, DateTime.UtcNow);
+        lock (_cacheLock)
+        {
+            _memory[tkey] = new CachedLyrics(result, DateTime.UtcNow);
+        }
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(tpath)!);

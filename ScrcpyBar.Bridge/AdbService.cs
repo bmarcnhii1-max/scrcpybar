@@ -123,9 +123,9 @@ public class AdbService
             // reads, the pipe fills up and adb deadlocks until the timeout.
             var errorTask = process.StandardError.ReadToEndAsync(cts.Token);
             await process.WaitForExitAsync(cts.Token);
-            await outputTask;
+            string output = await outputTask;
             await errorTask;
-            return await outputTask;
+            return output;
         }
         catch (OperationCanceledException)
         {
