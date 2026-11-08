@@ -199,7 +199,13 @@ class MediaRepository private constructor(private val appContext: Context) {
         if (up != null) {
             // Toggle semantics live on this one action; the player flips like on/off.
             // Only send when it would change the state to avoid double toggles.
-            if (isLikedFromCustomActions(listOf(up)) != liked) {
+            // Unknown state must never toggle (it could invert the like).
+            val current = isLikedFromCustomActions(listOf(up))
+                ?: return ControlResult.Failure(
+                    HttpErrors.MEDIA_ERROR,
+                    "like state is unknown for this player"
+                )
+            if (current != liked) {
                 controller.transportControls.sendCustomAction("thumbs_up_action", null)
             }
             return null
@@ -318,9 +324,10 @@ class MediaRepository private constructor(private val appContext: Context) {
 
         val elapsed = SystemClock.elapsedRealtime() - state.lastPositionUpdateTime
         if (elapsed < 0L) return base
+        val speed = state.playbackSpeed.coerceAtLeast(0f).coerceAtMost(8f)
         // Position advances at the playback rate: at 2x speed one wall-clock second moves
         // the playhead two seconds.
-        return base + (elapsed * state.playbackSpeed).toLong()
+        return (base + elapsed * speed).toLong().coerceAtLeast(0L)
     }
 
     /**
@@ -363,6 +370,9 @@ class MediaRepository private constructor(private val appContext: Context) {
     private fun decodeBitmap(uriText: String): Bitmap? {
         val resolver = appContext.contentResolver
         val uri = Uri.parse(uriText)
+        // Only content URIs are legitimate artwork sources: file:// URIs would
+        // turn the artwork path into a local file read.
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val thumbnail = runCatching {
@@ -372,7 +382,21 @@ class MediaRepository private constructor(private val appContext: Context) {
         }
 
         openStream(resolver, uri)?.use { stream ->
-            return BitmapFactory.decodeStream(stream)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(stream, null, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            if (bounds.outWidth > 4096 || bounds.outHeight > 4096) return null
+            var sample = 1
+            while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) {
+                sample *= 2
+            }
+            return openStream(resolver, uri)?.use { reopened ->
+                BitmapFactory.decodeStream(
+                    reopened,
+                    null,
+                    BitmapFactory.Options().apply { inSampleSize = sample }
+                )
+            }
         }
         return null
     }
@@ -395,7 +419,11 @@ class MediaRepository private constructor(private val appContext: Context) {
             synchronized(lock) { lastAccessError = "MediaSessionManager is unavailable" }
             return
         }
+
+        // Guard: never stack a second active-sessions listener over a live one.
         synchronized(lock) { manager = mediaSessionManager }
+        val alreadyAttached = synchronized(lock) { sessionsListener != null }
+        if (alreadyAttached) return
 
         val component = listenerComponent()
         val listener = MediaSessionManager.OnActiveSessionsChangedListener { refresh(force = true) }
@@ -425,9 +453,11 @@ class MediaRepository private constructor(private val appContext: Context) {
         synchronized(lock) {
             if (!force && now - lastRefreshElapsedRealtime < MIN_REFRESH_INTERVAL_MS) return
             if (!refreshing.compareAndSet(false, true)) return
-            lastRefreshElapsedRealtime = now
         }
 
+        // Only a completed refresh stamps the timestamp and clears the error:
+        // stamping at the start served stale data with a clean status.
+        var succeeded = false
         try {
             val mediaSessionManager = synchronized(lock) { manager }
                 ?: (appContext.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager)
@@ -438,10 +468,14 @@ class MediaRepository private constructor(private val appContext: Context) {
                 mediaSessionManager.getActiveSessions(listenerComponent()) ?: emptyList()
             } catch (t: Throwable) {
                 synchronized(lock) { lastAccessError = "cannot read active sessions: ${t.messageOrType()}" }
-                emptyList()
+                return
             }
 
-            synchronized(lock) { lastAccessError = null }
+            synchronized(lock) {
+                lastAccessError = null
+                lastRefreshElapsedRealtime = SystemClock.elapsedRealtime()
+            }
+            succeeded = true
             applySessions(activeControllers)
             notifyObservers()
         } finally {

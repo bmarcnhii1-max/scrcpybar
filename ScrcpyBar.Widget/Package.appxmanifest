@@ -106,7 +106,7 @@
   </Extensions>
 
   <Capabilities>
-    <Capability Name="internetClient" />
+    <!-- The widget talks only to the local bridge on 127.0.0.1. -->
     <Capability Name="privateNetworkClientServer" />
   </Capabilities>
 </Package>

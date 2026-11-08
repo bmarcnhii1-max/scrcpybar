@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -47,8 +48,8 @@ public class LyricsService
 
     private readonly HttpClient _http;
     private readonly ILogger<LyricsService> _logger;
-    private readonly SemaphoreSlim _lock = new(1, 1);
-    private readonly Dictionary<string, CachedLyrics> _memory = new(StringComparer.Ordinal);
+    private readonly object _backoffGate = new();
+    private readonly ConcurrentDictionary<string, CachedLyrics> _memory = new(StringComparer.Ordinal);
 
     /// <summary>Per-provider throttle state: one API being busy must not mute the other.</summary>
     private sealed class ProviderBackoff
@@ -66,7 +67,7 @@ public class LyricsService
         ["lrcmux"] = new(),
         ["synclrc"] = new(),
     };
-    private readonly Dictionary<string, DateTime> _lastAttemptAt = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTime> _lastAttemptAt = new(StringComparer.Ordinal);
 
     /// <summary>When a track may be retried after a failed lookup (throttle/network noise).</summary>
     private static readonly TimeSpan FailedRetryInterval = TimeSpan.FromMinutes(2);
@@ -96,7 +97,7 @@ public class LyricsService
     /// Returns the lyrics for a track. The result is cached per artist/title, so repeated calls
     /// for the same song are free.
     /// </summary>
-    public async Task<LyricsResult> GetAsync(string title, string artist, long durationMs, bool forceRefresh = false, string? lang = null)
+    public async Task<LyricsResult> GetAsync(string title, string artist, long durationMs, bool forceRefresh = false, string? lang = null, CancellationToken ct = default)
     {
         var (rawTitle, rawArtist) = CleanNames(title, artist);
 
@@ -143,6 +144,7 @@ public class LyricsService
             return new LyricsResult(false, false, "", new List<LyricLine>(), "unavailable");
         }
         _lastAttemptAt[key] = DateTime.UtcNow;
+        TrimAttemptJournal();
 
         if (!forceRefresh && _memory.TryGetValue(key, out var cached))
         {
@@ -151,7 +153,7 @@ public class LyricsService
             {
                 return cached.Result;
             }
-            _memory.Remove(key);
+            _memory.TryRemove(key, out _);
         }
 
         string cachePath = CachePath(key);
@@ -159,7 +161,7 @@ public class LyricsService
         {
             try
             {
-                string raw = await File.ReadAllTextAsync(cachePath);
+                string raw = await File.ReadAllTextAsync(cachePath, ct);
                 var result = ParseCached(raw, key);
                 if (!IsStalePlainCache(result) && result.Found)
                 {
@@ -167,64 +169,106 @@ public class LyricsService
                     return result;
                 }
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 _logger.LogWarning("Lyrics cache read failed: {Message}", ex.Message);
             }
         }
 
-        await _lock.WaitAsync();
-        try
+        if (!forceRefresh && _memory.TryGetValue(key, out var afterWait))
         {
-            if (!forceRefresh && _memory.TryGetValue(key, out var afterLock))
+            if (!IsStalePlainCache(afterWait.Result) &&
+                (afterWait.Result.Found || DateTime.UtcNow - afterWait.CachedAt < NegativeTtl))
             {
-                if (!IsStalePlainCache(afterLock.Result) &&
-                    (afterLock.Result.Found || DateTime.UtcNow - afterLock.CachedAt < NegativeTtl))
-                {
-                    return afterLock.Result;
-                }
-                _memory.Remove(key);
+                return afterWait.Result;
             }
+            _memory.TryRemove(key, out _);
+        }
 
-            var fetched = await FetchAsync(rawTitle, rawArtist, cleanTitle, cleanArtist, durationMs);
+        // Fetch outside any lock: providers can take tens of seconds and must
+        // not block other tracks. A concurrent fetch for the same key simply
+        // overwrites with the same value.
+        var fetched = await FetchAsync(rawTitle, rawArtist, cleanTitle, cleanArtist, durationMs, ct);
 
-            // A throttled lrclib must not be remembered as "no lyrics": the warmup and the
-            // widget have to retry once the pause expires.
-            if (fetched.Source != "unavailable")
+        // A throttled lrclib must not be remembered as "no lyrics": the warmup and the
+        // widget have to retry once the pause expires.
+        if (fetched.Source != "unavailable")
+        {
+            if (_memory.Count > 500)
             {
+                // Drop the negative entries first: found lyrics are cheap to re-read from disk.
+                foreach (var stale in _memory.Where(kv => !kv.Value.Result.Found).Select(kv => kv.Key).ToList())
+                {
+                    _memory.TryRemove(stale, out _);
+                }
                 if (_memory.Count > 500)
                 {
-                    // Drop the negative entries first: found lyrics are cheap to re-read from disk.
-                    foreach (var stale in _memory.Where(kv => !kv.Value.Result.Found).Select(kv => kv.Key).ToList())
-                    {
-                        _memory.Remove(stale);
-                    }
-                    if (_memory.Count > 500)
-                    {
-                        _memory.Clear();
-                    }
+                    _memory.Clear();
                 }
-                _memory[key] = new CachedLyrics(fetched, DateTime.UtcNow);
             }
+            _memory[key] = new CachedLyrics(fetched, DateTime.UtcNow);
+        }
 
-            if (fetched.Found)
+        if (fetched.Found)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
+                await File.WriteAllTextAsync(cachePath, Serialize(fetched), ct);
+                TrimDiskCache();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Lyrics cache write failed: {Message}", ex.Message);
+            }
+        }
+
+        return fetched;
+    }
+
+    private void TrimAttemptJournal()
+    {
+        if (_lastAttemptAt.Count <= 1000)
+        {
+            return;
+        }
+
+        var cutoff = DateTime.UtcNow - FailedRetryInterval;
+        foreach (var kv in _lastAttemptAt.Where(kv => kv.Value < cutoff).Select(kv => kv.Key).ToList())
+        {
+            _lastAttemptAt.TryRemove(kv, out _);
+        }
+    }
+
+    private void TrimDiskCache()
+    {
+        try
+        {
+            string dir = AppPaths.DataSubDir(CacheDirectoryName);
+            var files = new DirectoryInfo(dir).GetFiles("*.lyrics").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+            long total = files.Sum(f => f.Length);
+            foreach (var file in files.Skip(500).Concat(files.Where(f => total > 50L * 1024 * 1024)))
             {
                 try
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
-                    await File.WriteAllTextAsync(cachePath, Serialize(fetched));
+                    total -= file.Length;
+                    file.Delete();
                 }
-                catch (Exception ex)
+                catch
                 {
-                    _logger.LogWarning("Lyrics cache write failed: {Message}", ex.Message);
                 }
             }
-
-            return fetched;
         }
-        finally
+        catch
         {
-            _lock.Release();
         }
     }
 
@@ -344,8 +388,9 @@ public class LyricsService
     private async Task<List<string>?> TranslateGoogleAsync(List<string> texts)
     {
         var translated = new List<string>();
-        foreach (string chunk in ChunkLines(texts, 3500))
+        foreach (string chunkRaw in ChunkLines(texts, 3500))
         {
+            string chunk = chunkRaw.Replace("\r\n", "\n").Replace('\r', '\n');
             int expected = chunk.Split('\n').Length;
             string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=" +
                 Uri.EscapeDataString(chunk);
@@ -367,7 +412,7 @@ public class LyricsService
             {
                 return null;
             }
-            var parts = blob.Split('\n').Select(p => p.Trim()).ToList();
+            var parts = blob.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n').Select(p => p.Trim()).ToList();
             if (parts.Count != expected)
             {
                 return null;
@@ -386,8 +431,9 @@ public class LyricsService
             return null;
         }
         var translated = new List<string>();
-        foreach (string chunk in ChunkLines(texts, 450))
+        foreach (string chunkRaw in ChunkLines(texts, 450))
         {
+            string chunk = chunkRaw.Replace("\r\n", "\n").Replace('\r', '\n');
             int expected = chunk.Split('\n').Length;
             string url = "https://api.mymemory.translated.net/get?q=" +
                 Uri.EscapeDataString(chunk) + "&langpair=en|ru";
@@ -408,7 +454,7 @@ public class LyricsService
                 return null;
             }
             // MyMemory HTML-encodes newlines as &#10; — decode before splitting.
-            var parts = System.Net.WebUtility.HtmlDecode(blob).Split('\n').Select(p => p.Trim()).ToList();
+            var parts = System.Net.WebUtility.HtmlDecode(blob).Replace("\r\n", "\n").Replace('\r', '\n').Split('\n').Select(p => p.Trim()).ToList();
             if (parts.Count != expected)
             {
                 return null;
@@ -577,7 +623,7 @@ public class LyricsService
                             if (prop.Value.ValueKind == JsonValueKind.String)
                             {
                                 string isrc = (prop.Value.GetString() ?? "").Trim();
-                                if (isrc.Length > 0)
+                                if (IsValidIsrc(isrc))
                                 {
                                     table[Normalize(prop.Name)] = isrc;
                                 }
@@ -597,16 +643,20 @@ public class LyricsService
         }
     }
 
+    // ISRCs are 12 alphanumerics. Anything else is rejected before it touches a URL.
+    private static bool IsValidIsrc(string? isrc) => !string.IsNullOrEmpty(isrc) && isrc.Length == 12 && isrc.All(c => char.IsLetterOrDigit(c));
+
     /// <summary>Pinned ISRC first: skips search roulette for gifted tracks.</summary>
-    private async Task<LyricsResult?> FetchPinnedAsync(string rawTitle)
+    private async Task<LyricsResult?> FetchPinnedAsync(string rawTitle, CancellationToken ct = default)
     {
         const string provider = "lrc.red";
-        if (!Pins.TryGetValue(Normalize(rawTitle), out string? isrc) || string.IsNullOrEmpty(isrc))
+        if (!Pins.TryGetValue(Normalize(rawTitle), out string? isrc) || string.IsNullOrEmpty(isrc) || !IsValidIsrc(isrc))
         {
             return null;
         }
 
-        var (ttmlOk, ttml) = await GetTextAsync(provider, "https://lrc.red/s/" + isrc + ".ttml");
+        ct.ThrowIfCancellationRequested();
+        var (ttmlOk, ttml) = await GetTextAsync(provider, "https://lrc.red/s/" + Uri.EscapeDataString(isrc) + ".ttml", ct);
         if (ttmlOk)
         {
             var lines = ParseTtml(ttml);
@@ -615,7 +665,7 @@ public class LyricsService
                 return new LyricsResult(true, false, "", lines, "lrc.red", "");
             }
         }
-        var (lrcOk, lrc) = await GetTextAsync(provider, "https://lrc.red/s/" + isrc + ".lrc");
+        var (lrcOk, lrc) = await GetTextAsync(provider, "https://lrc.red/s/" + Uri.EscapeDataString(isrc) + ".lrc", ct);
         if (lrcOk)
         {
             var lines = ParseLrc(lrc);
@@ -627,7 +677,7 @@ public class LyricsService
         return null;
     }
 
-    private async Task<LyricsResult> FetchAsync(string rawTitle, string rawArtist, string title, string artist, long durationMs)
+    private async Task<LyricsResult> FetchAsync(string rawTitle, string rawArtist, string title, string artist, long durationMs, CancellationToken ct = default)
     {
         try
         {
@@ -637,7 +687,7 @@ public class LyricsService
                 return WithEstimatedTiming(bundled, durationMs > 0 ? (int)(durationMs / 1000) : 0);
             }
 
-            var pinned = await FetchPinnedAsync(rawTitle);
+            var pinned = await FetchPinnedAsync(rawTitle, ct);
             if (pinned != null)
             {
                 return WithEstimatedTiming(pinned, durationMs > 0 ? (int)(durationMs / 1000) : 0);
@@ -1252,44 +1302,58 @@ public class LyricsService
     private static bool IsPaused(ProviderBackoff state) =>
         DateTime.UtcNow < state.PausedUntil;
 
-    private bool IsPaused(string provider) =>
-        _backoff.TryGetValue(provider, out var state) && IsPaused(state);
+    private bool IsPaused(string provider)
+    {
+        lock (_backoffGate)
+        {
+            return _backoff.TryGetValue(provider, out var state) && IsPaused(state);
+        }
+    }
 
     /// <summary>Escalating pause (2m, 4m, 8m... capped at 30m). Strikes reset only after
     /// a streak of successes, so one lucky hit between bans does not reopen the floodgate.</summary>
     private void NoteStrike(string provider, TimeSpan? retryAfter = null)
     {
-        if (!_backoff.TryGetValue(provider, out var state))
+        int strikes;
+        TimeSpan pause;
+        lock (_backoffGate)
         {
-            return;
-        }
+            if (!_backoff.TryGetValue(provider, out var state))
+            {
+                return;
+            }
 
-        state.Strikes++;
-        state.SuccessStreak = 0;
-        double seconds = 120.0 * Math.Pow(2, Math.Min(state.Strikes - 1, 4));
-        TimeSpan pause = TimeSpan.FromSeconds(Math.Min(seconds, 30.0 * 60.0));
-        if (retryAfter is TimeSpan delta && delta > pause)
-        {
-            pause = delta;
-        }
+            state.Strikes++;
+            state.SuccessStreak = 0;
+            strikes = state.Strikes;
+            double seconds = 120.0 * Math.Pow(2, Math.Min(state.Strikes - 1, 4));
+            pause = TimeSpan.FromSeconds(Math.Min(seconds, 30.0 * 60.0));
+            if (retryAfter is TimeSpan delta && delta > pause)
+            {
+                pause = delta;
+            }
 
-        state.PausedUntil = DateTime.UtcNow + pause;
+            state.PausedUntil = DateTime.UtcNow + pause;
+        }
         _logger.LogWarning(
             "{Provider} is unavailable, pausing lookups for {Minutes} minutes (strike {Strike})",
-            provider, pause.TotalMinutes, state.Strikes);
+            provider, pause.TotalMinutes, strikes);
     }
 
     private void NoteSuccess(string provider)
     {
-        if (!_backoff.TryGetValue(provider, out var state))
+        lock (_backoffGate)
         {
-            return;
-        }
+            if (!_backoff.TryGetValue(provider, out var state))
+            {
+                return;
+            }
 
-        state.SuccessStreak++;
-        if (state.SuccessStreak >= 5)
-        {
-            state.Strikes = 0;
+            state.SuccessStreak++;
+            if (state.SuccessStreak >= 5)
+            {
+                state.Strikes = 0;
+            }
         }
     }
 
@@ -1461,7 +1525,7 @@ public class LyricsService
         string isrc = best.TryGetProperty("isrc", out var isrcProp) && isrcProp.ValueKind == JsonValueKind.String
             ? isrcProp.GetString() ?? ""
             : "";
-        if (isrc.Length == 0)
+        if (isrc.Length == 0 || !IsValidIsrc(isrc))
         {
             return null;
         }
@@ -1470,7 +1534,7 @@ public class LyricsService
         string hitAlbumFinal = best.TryGetProperty("album", out var ta) && ta.ValueKind == JsonValueKind.String ? ta.GetString() ?? "" : "";
         string version = ExtractVersionLabel(hitTitleFinal, hitAlbumFinal);
 
-        var (ttmlOk, ttml) = await GetTextAsync(provider, "https://lrc.red/s/" + isrc + ".ttml");
+        var (ttmlOk, ttml) = await GetTextAsync(provider, "https://lrc.red/s/" + Uri.EscapeDataString(isrc) + ".ttml");
         if (ttmlOk)
         {
             var lines = ParseTtml(ttml);
@@ -1483,7 +1547,7 @@ public class LyricsService
         {
             return new LyricsResult(false, false, "", new List<LyricLine>(), "unavailable");
         }
-        var (lrcOk, lrc) = await GetTextAsync(provider, "https://lrc.red/s/" + isrc + ".lrc");
+        var (lrcOk, lrc) = await GetTextAsync(provider, "https://lrc.red/s/" + Uri.EscapeDataString(isrc) + ".lrc");
         if (lrcOk)
         {
             var lines = ParseLrc(lrc);
@@ -1630,7 +1694,7 @@ public class LyricsService
     }
 
     /// <summary>Plain-text fetch for endpoints that serve LRC/TTML/documents as text.</summary>
-    private async Task<(bool Ok, string Body)> GetTextAsync(string provider, string url)
+    private async Task<(bool Ok, string Body)> GetTextAsync(string provider, string url, CancellationToken ct = default)
     {
         if (IsPaused(provider))
         {
@@ -1639,7 +1703,7 @@ public class LyricsService
 
         try
         {
-            using var response = await _http.GetAsync(url);
+            using var response = await _http.GetAsync(url, ct);
             if (response.StatusCode == HttpStatusCode.NotFound ||
                 response.StatusCode == HttpStatusCode.Unauthorized)
             {
@@ -1654,16 +1718,21 @@ public class LyricsService
             }
             if (!response.IsSuccessStatusCode)
             {
-                _logger.LogWarning("{Provider} returned {Status} for {Path}", provider, response.StatusCode, url);
+                // The URL carries title/artist in its query string: never log it verbatim.
+                _logger.LogWarning("{Provider} returned {Status}", provider, response.StatusCode);
                 return (false, "");
             }
 
             NoteSuccess(provider);
-            return (true, await response.Content.ReadAsStringAsync());
+            return (true, await response.Content.ReadAsStringAsync(ct));
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, "");
         }
         catch (Exception ex)
         {
-            _logger.LogWarning("{Provider} request failed for {Path}: {Message}", provider, url, ex.Message);
+            _logger.LogWarning("{Provider} request failed: {Message}", provider, ex.Message);
             return (false, "");
         }
     }
@@ -1817,7 +1886,7 @@ public class LyricsService
 
         try
         {
-            using var response = await _http.GetAsync(url);
+            using var response = await _http.GetAsync(url).WaitAsync(TimeSpan.FromSeconds(12));
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
                 NoteSuccess(provider);
@@ -1831,7 +1900,7 @@ public class LyricsService
             }
             if (!response.IsSuccessStatusCode)
             {
-                _logger.LogWarning("{Provider} returned {Status} for {Path}", provider, response.StatusCode, url);
+                _logger.LogWarning("{Provider} returned {Status}", provider, response.StatusCode);
                 return (false, default);
             }
 
@@ -1846,15 +1915,19 @@ public class LyricsService
             // Reached when HttpClient surfaces the status as an exception (auto-decompress
             // failures, etc.) - apply the same backoff as the normal status path.
             NoteStrike(provider, null);
-            var state = _backoff[provider];
+            int strikes;
+            lock (_backoffGate)
+            {
+                strikes = _backoff.TryGetValue(provider, out var state) ? state.Strikes : 0;
+            }
             _logger.LogWarning(
                 "{Provider} unavailable via exception ({Status}), pausing (strike {Strike})",
-                provider, ex.StatusCode, state.Strikes);
+                provider, ex.StatusCode, strikes);
             return (false, default);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning("{Provider} request failed for {Path}: {Message}", provider, url, ex.Message);
+            _logger.LogWarning("{Provider} request failed: {Message}", provider, ex.Message);
             return (false, default);
         }
     }
@@ -2152,16 +2225,14 @@ public class LyricsService
 
     private static string BuildKey(string artist, string title, long durationMs)
     {
-        // v3: bundled/pinned tracks must not reuse search-roulette entries cached
-        // under the old scheme. Old files stay on disk orphaned (kilobytes) and
-        // are simply never read again.
+        // v4: 4-byte keys collide too easily at scale; widen to 8 bytes (16 hex).
         long seconds = durationMs > 0 ? durationMs / 1000L : 0;
-        string raw = $"v3|{artist.ToLowerInvariant()}|{title.ToLowerInvariant()}|{seconds}";
+        string raw = $"v4|{artist.ToLowerInvariant()}|{title.ToLowerInvariant()}|{seconds}";
         // string.GetHashCode() is randomized per process on .NET, so a hash-based cache file
         // name would never match again after a restart. SHA-256 is stable across runs.
         using var sha = System.Security.Cryptography.SHA256.Create();
         byte[] hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(raw));
-        return Convert.ToHexString(hash, 0, 4);
+        return Convert.ToHexString(hash, 0, 8);
     }
 
     private static string CachePath(string key) =>

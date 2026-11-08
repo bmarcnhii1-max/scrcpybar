@@ -49,17 +49,109 @@ public class AdbService
     private DateTime _lastUiXmlTime = DateTime.MinValue;
     private DateTime _lastArtProbe = DateTime.MinValue;
     private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly object _companionHttpGate = new();
     private HttpClient _companionHttp = CreateCompanionHttp();
     private bool _companionForwarded;
     private DateTime _companionRetryAfter = DateTime.MinValue;
 
-    private static HttpClient CreateCompanionHttp() => new HttpClient
+    /// <summary>Takes a snapshot of the companion client; never dispose the live instance.</summary>
+    private HttpClient CompanionHttp()
     {
-        BaseAddress = new Uri("http://127.0.0.1:39282"),
-        // A seek has to travel to the phone and the app has to apply it, which regularly takes
-        // longer than two seconds when the phone is busy.
-        Timeout = TimeSpan.FromSeconds(8)
-    };
+        lock (_companionHttpGate)
+        {
+            return _companionHttp;
+        }
+    }
+
+    private void ReplaceCompanionHttp()
+    {
+        lock (_companionHttpGate)
+        {
+            var old = _companionHttp;
+            _companionHttp = CreateCompanionHttp(_companionToken);
+            old.Dispose();
+        }
+    }
+
+    private static bool IsValidSerial(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial) || serial.Length > 64)
+        {
+            return false;
+        }
+
+        // Adb serials are alphanumerics plus ., _, -, : (emulator-5554). Anything
+        // else could inject a new adb argument.
+        foreach (char c in serial)
+        {
+            if (!char.IsLetterOrDigit(c) && c != '.' && c != '_' && c != '-' && c != ':')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private string _companionToken = "";
+
+    private static HttpClient CreateCompanionHttp(string token = "")
+    {
+        var client = new HttpClient
+        {
+            BaseAddress = new Uri("http://127.0.0.1:39282"),
+            // A seek has to travel to the phone and the app has to apply it, which regularly takes
+            // longer than two seconds when the phone is busy.
+            Timeout = TimeSpan.FromSeconds(8)
+        };
+        if (!string.IsNullOrEmpty(token))
+        {
+            client.DefaultRequestHeaders.Authorization =
+                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        }
+
+        return client;
+    }
+
+    /// <summary>
+    /// Reads the companion's bearer token from its private SharedPreferences file.
+    /// The companion builds with auth enabled by default, so without this the bridge
+    /// would get 401 from every companion endpoint. `run-as` works because the
+    /// installed APK is a debug build; a release build would need the user to
+    /// paste the token via SCRCPYBAR_COMPANION_TOKEN.
+    /// </summary>
+    private async Task RefreshCompanionTokenAsync()
+    {
+        string env = Environment.GetEnvironmentVariable("SCRCPYBAR_COMPANION_TOKEN") ?? "";
+        if (!string.IsNullOrWhiteSpace(env))
+        {
+            if (_companionToken != env.Trim())
+            {
+                _companionToken = env.Trim();
+                ReplaceCompanionHttp();
+            }
+
+            return;
+        }
+
+        string xml = await RunAdbCommandAsync(
+            Adb("shell run-as com.scrcpybar.companion cat shared_prefs/scrcpybar_companion.xml"), 3000);
+        if (string.IsNullOrWhiteSpace(xml))
+        {
+            return;
+        }
+
+        var match = Regex.Match(xml, @"name=""http_token""[^>]*>([^<]+)<");
+        if (match.Success)
+        {
+            string token = match.Groups[1].Value.Trim();
+            if (!string.IsNullOrWhiteSpace(token) && _companionToken != token)
+            {
+                _companionToken = token;
+                ReplaceCompanionHttp();
+            }
+        }
+    }
 
 
     public AdbService(ILogger<AdbService> logger)
@@ -140,6 +232,51 @@ public class AdbService
         }
     }
 
+    /// <summary>Argument-vector overload: each argv element becomes one OS argument,
+    /// so paths containing spaces/quotes cannot break out of their slot.</summary>
+    public async Task<string> RunAdbCommandAsync(string[] argv, int timeoutMs = 4000)
+    {
+        using var process = new Process();
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = _adbPath,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8
+        };
+        foreach (var a in argv)
+        {
+            startInfo.ArgumentList.Add(a);
+        }
+
+        process.StartInfo = startInfo;
+
+        try
+        {
+            process.Start();
+            using var cts = new CancellationTokenSource(timeoutMs);
+            var outputTask = process.StandardOutput.ReadToEndAsync(cts.Token);
+            var errorTask = process.StandardError.ReadToEndAsync(cts.Token);
+            await process.WaitForExitAsync(cts.Token);
+            await outputTask;
+            await errorTask;
+            return await outputTask;
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(true); } catch { }
+            _logger.LogWarning("ADB command timed out after {Timeout}ms: {Args}", timeoutMs, string.Join(" ", argv));
+            return string.Empty;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("ADB command failed ({Args}): {Message}", string.Join(" ", argv), ex.Message);
+            return string.Empty;
+        }
+    }
+
     public async Task<byte[]?> RunAdbBinaryAsync(string arguments, int timeoutMs = 6000)
     {
         using var process = new Process();
@@ -153,12 +290,15 @@ public class AdbService
             CreateNoWindow = true
         };
 
+        // Screenshots are a few MB. Cap the captured output so a runaway adb
+        // cannot exhaust memory buffering the stream with no limit.
+        const int maxBytes = 32 * 1024 * 1024;
         try
         {
             process.Start();
             using var cts = new CancellationTokenSource(timeoutMs);
             using var output = new MemoryStream();
-            Task copyTask = process.StandardOutput.BaseStream.CopyToAsync(output, cts.Token);
+            var copyTask = CopyLimitedAsync(process.StandardOutput.BaseStream, output, maxBytes, cts.Token);
             Task<string> errorTask = process.StandardError.ReadToEndAsync(cts.Token);
             await process.WaitForExitAsync(cts.Token);
             await copyTask;
@@ -177,6 +317,23 @@ public class AdbService
         }
     }
 
+    private static async Task CopyLimitedAsync(Stream input, Stream output, int maxBytes, CancellationToken ct)
+    {
+        byte[] buffer = new byte[64 * 1024];
+        int read;
+        int total = 0;
+        while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+        {
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new OperationCanceledException("ADB output exceeds size limit.");
+            }
+
+            await output.WriteAsync(buffer.AsMemory(0, read), ct);
+        }
+    }
+
     // ---------------------------------------------------------------- multi device
 
     private string _deviceSerial = "";
@@ -192,8 +349,23 @@ public class AdbService
     /// Prefixes an adb command with the selected device. Without it adb silently picks the first
     /// attached phone, which is the wrong one as soon as two devices are plugged in.
     /// </summary>
-    private string Adb(string arguments) =>
-        string.IsNullOrEmpty(_deviceSerial) ? arguments : $"-s {_deviceSerial} {arguments}";
+    private string Adb(string arguments)
+    {
+        // _deviceSerial comes from device.txt / SCRCPYBAR_DEVICE or `adb devices`.
+        // Validate it before it ever lands inside an adb argument string.
+        if (string.IsNullOrEmpty(_deviceSerial))
+        {
+            return arguments;
+        }
+
+        if (!IsValidSerial(_deviceSerial))
+        {
+            _logger.LogWarning("Ignoring invalid device serial: {Serial}", _deviceSerial);
+            return arguments;
+        }
+
+        return $"-s {_deviceSerial} {arguments}";
+    }
 
     private async Task<List<string>> ListDeviceSerialsAsync()
     {
@@ -211,7 +383,7 @@ public class AdbService
             }
 
             var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2 && parts[1] == "device")
+            if (parts.Length >= 2 && parts[1] == "device" && IsValidSerial(parts[0]))
             {
                 serials.Add(parts[0]);
             }
@@ -368,8 +540,14 @@ public class AdbService
             return;
         }
 
+        if (!IsValidSerial(serial))
+        {
+            _logger.LogWarning("Refusing to install on invalid serial: {Serial}", serial);
+            return;
+        }
+
         _logger.LogInformation("Installing the companion app on {Serial}", serial);
-        string install = await RunAdbCommandAsync($"-s {serial} install -r \"{apk}\"", 90000);
+        string install = await RunAdbCommandAsync(new[] { "-s", serial, "install", "-r", Path.GetFullPath(apk) }, 90000);
         if (!install.Contains("Success"))
         {
             _logger.LogWarning(
@@ -466,12 +644,12 @@ public class AdbService
 
         // The old socket may still be pooled in the HttpClient and would fail on the next
         // request, so the connection pool is replaced together with the forward.
-        _companionHttp.Dispose();
-        _companionHttp = CreateCompanionHttp();
+        ReplaceCompanionHttp();
+        await RefreshCompanionTokenAsync();
 
         try
         {
-            using var response = await _companionHttp.GetAsync("/health");
+            using var response = await CompanionHttp().GetAsync("/health");
             if (response.IsSuccessStatusCode)
             {
                 _companionForwarded = true;
@@ -486,10 +664,11 @@ public class AdbService
         // The companion may simply not be running yet on this phone.
         await StartCompanionAppAsync(_deviceSerial);
         await Task.Delay(1500);
+        await RefreshCompanionTokenAsync();
 
         try
         {
-            using var response = await _companionHttp.GetAsync("/health");
+            using var response = await CompanionHttp().GetAsync("/health");
             if (response.IsSuccessStatusCode)
             {
                 _companionForwarded = true;
@@ -530,7 +709,7 @@ public class AdbService
 
         try
         {
-            using var response = await _companionHttp.GetAsync("/state");
+            using var response = await CompanionHttp().GetAsync("/state");
             if (!response.IsSuccessStatusCode)
             {
                 return null;
@@ -595,7 +774,7 @@ public class AdbService
                 ? $"{{\"action\":\"{action}\",\"positionMs\":{positionMs.Value}}}"
                 : $"{{\"action\":\"{action}\"}}";
             using var content = new StringContent(body, Encoding.UTF8, "application/json");
-            using var response = await _companionHttp.PostAsync("/control", content);
+            using var response = await CompanionHttp().PostAsync("/control", content);
             return response.IsSuccessStatusCode;
         }
         catch (Exception ex)
@@ -726,7 +905,16 @@ public class AdbService
             }
 
             var dumpOutput = await RunAdbCommandAsync(Adb("shell dumpsys media_session"), 3000);
-            var track = ParseMediaSession(dumpOutput);
+            TrackInfo track;
+            try
+            {
+                track = ParseMediaSession(dumpOutput);
+            }
+            catch (RegexMatchTimeoutException ex)
+            {
+                _logger.LogWarning("media_session parse timed out: {Message}", ex.Message);
+                track = new TrackInfo(true, false, "", "", "", false, "", "", 0, 15, "Не удалось разобрать данные плеера");
+            }
 
             // Fetch volume
             var durationMs = await GetTrackDurationAsync(track);
@@ -860,19 +1048,20 @@ public class AdbService
                     return coverPath;
                 }
 
-                using var response = await _companionHttp.GetAsync($"/artwork?packageName={Uri.EscapeDataString(track.PackageName)}");
+                using var response = await CompanionHttp().GetAsync($"/artwork?packageName={Uri.EscapeDataString(track.PackageName)}");
                 if (!response.IsSuccessStatusCode)
                 {
                     return "";
                 }
 
                 byte[] bytes = await response.Content.ReadAsByteArrayAsync();
-                if (bytes.Length == 0)
+                if (bytes.Length == 0 || bytes.Length > 10 * 1024 * 1024)
                 {
                     return "";
                 }
 
                 Directory.CreateDirectory(coverDirectory);
+                TrimCoverCache(coverDirectory, maxFiles: 200, maxBytes: 100L * 1024 * 1024);
                 await File.WriteAllBytesAsync(coverPath, bytes);
                 return coverPath;
             }
@@ -921,8 +1110,10 @@ public class AdbService
             try
             {
                 Directory.CreateDirectory(coverDirectory);
+                TrimCoverCache(coverDirectory, maxFiles: 200, maxBytes: 100L * 1024 * 1024);
                 var (left, top, right, bottom) = bounds.Value;
-                using var source = Image.FromStream(new MemoryStream(screenshot));
+                using var screenshotStream = new MemoryStream(screenshot);
+                using var source = Image.FromStream(screenshotStream);
                 int x = Math.Clamp(left, 0, Math.Max(0, source.Width - 1));
                 int y = Math.Clamp(top, 0, Math.Max(0, source.Height - 1));
                 int width = Math.Clamp(right - x, 1, source.Width - x);
@@ -973,11 +1164,15 @@ public class AdbService
 
         private static (int Left, int Top, int Right, int Bottom)? ParseBounds(Match match)
         {
-            return (
-                int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture),
-                int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture),
-                int.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture),
-                int.Parse(match.Groups[4].Value, CultureInfo.InvariantCulture));
+            if (!int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int left) ||
+                !int.TryParse(match.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int top) ||
+                !int.TryParse(match.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int right) ||
+                !int.TryParse(match.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int bottom))
+            {
+                return null;
+            }
+
+            return (left, top, right, bottom);
         }
 
         private async Task<long> GetEstimatedPositionAsync(TrackInfo track)
@@ -1006,21 +1201,20 @@ public class AdbService
             // 1. Primary method: cmd audio get-stream-volume 3
             var audioOutput = await RunAdbCommandAsync(Adb("shell cmd audio get-stream-volume 3"), 2000);
             var matchAudio = Regex.Match(audioOutput, @"getStreamVolume\(3\)\s*->\s*(\d+)");
-            if (matchAudio.Success)
+            if (matchAudio.Success && int.TryParse(matchAudio.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int cur))
             {
-                int cur = int.Parse(matchAudio.Groups[1].Value);
-                return (cur, 15);
+                return (Math.Clamp(cur, 0, 15), 15);
             }
 
             // 2. Fallback: cmd media_session volume --stream 3 --get
             var output = await RunAdbCommandAsync(Adb("shell cmd media_session volume --stream 3 --get"), 2000);
             // Example: [V] volume is 13 in range [0..15]
             var match = Regex.Match(output, @"volume is (\d+) in range \[(\d+)\.\.(\d+)\]");
-            if (match.Success)
+            if (match.Success &&
+                int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int cur2) &&
+                int.TryParse(match.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int max))
             {
-                int cur = int.Parse(match.Groups[1].Value);
-                int max = int.Parse(match.Groups[3].Value);
-                return (cur, max);
+                return (Math.Clamp(cur2, 0, max <= 0 ? 15 : max), max <= 0 ? 15 : max);
             }
         }
         catch { }
@@ -1041,7 +1235,8 @@ public class AdbService
 
         // Find active session block
         // Find packages and descriptions
-        var sessionBlocks = Regex.Split(searchBlock, @"(?=\s+([A-Za-z0-9_]+(\s+[A-Za-z0-9_]+)*)\s+[a-zA-Z0-9_\.]+\/[a-zA-Z0-9_\.]+.*\(userId=\d+\))");
+        // Match timeout guards against catastrophic backtracking on very long dumps.
+        var sessionBlocks = Regex.Split(searchBlock, @"(?=\s+([A-Za-z0-9_]+(\s+[A-Za-z0-9_]+)*)\s+[a-zA-Z0-9_\.]+\/[a-zA-Z0-9_\.]+.*\(userId=\d+\))", RegexOptions.None, TimeSpan.FromSeconds(2));
 
         string? bestPackage = null;
         string? bestDescription = null;
@@ -1172,7 +1367,31 @@ public class AdbService
     {
         using var sha = System.Security.Cryptography.SHA256.Create();
         byte[] hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(value));
-        return Convert.ToHexString(hash, 0, 4);
+        return Convert.ToHexString(hash, 0, 8);
+    }
+
+    /// <summary>Drops the oldest files until the cover cache fits the limits.</summary>
+    private static void TrimCoverCache(string directory, int maxFiles, long maxBytes)
+    {
+        try
+        {
+            var files = new DirectoryInfo(directory).GetFiles().OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+            long total = files.Sum(f => f.Length);
+            foreach (var file in files.Skip(maxFiles).Concat(files.Where(f => total > maxBytes)))
+            {
+                try
+                {
+                    total -= file.Length;
+                    file.Delete();
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch
+        {
+        }
     }
 
     private static string GetFriendlyAppName(string? pkg) => pkg switch
@@ -1304,11 +1523,15 @@ public class AdbService
             return null;
         }
 
-        return (
-            int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture),
-            int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture),
-            int.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture),
-            int.Parse(match.Groups[4].Value, CultureInfo.InvariantCulture));
+        if (!int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int left) ||
+            !int.TryParse(match.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int top) ||
+            !int.TryParse(match.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int right) ||
+            !int.TryParse(match.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int bottom))
+        {
+            return null;
+        }
+
+        return (left, top, right, bottom);
     }
 
     public async Task VolumeUpAsync()

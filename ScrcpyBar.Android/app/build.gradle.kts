@@ -8,27 +8,37 @@ plugins {
 android {
     namespace = "com.scrcpybar.companion"
     compileSdk = 35
+    // 34.0.0 is the revision available in the Android SDK in this environment;
+    // compileSdk 35 with build-tools 34 is valid.
     buildToolsVersion = "34.0.0"
 
     defaultConfig {
         applicationId = "com.scrcpybar.companion"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.3"
+        versionCode = 4
+        versionName = "1.0.0"
 
         buildConfigField("int", "DEFAULT_PORT", "38080")
         buildConfigField("String", "API_VERSION", "\"1\"")
     }
 
-    // Shared debug key lives in the repo so local and CI builds carry the same
-    // signature and install as updates over each other. Debug-only, never trusted.
+    // Keystore passwords come from gradle properties or env vars, never from source.
+    // A local debug.keystore works without them: IDEs/CI pass the standard debug
+    // password via -Pandroid.debugKeystore.* or environment.
+    val keystoreFile = rootProject.file("debug.keystore")
+    val keystorePass: String? = (project.findProperty("android.debugKeystore.password") as? String)
+        ?: System.getenv("SCRCPYBAR_KEYSTORE_PASSWORD")
+    val signingKeyPass: String? = (project.findProperty("android.debugKeystore.keyPassword") as? String)
+        ?: System.getenv("SCRCPYBAR_KEY_PASSWORD")
     signingConfigs {
         create("sharedDebug") {
-            storeFile = rootProject.file("debug.keystore")
-            storePassword = "scrcpybar"
-            keyAlias = "scrcpybar-debug"
-            keyPassword = "scrcpybar"
+            storeFile = keystoreFile
+            storePassword = keystorePass
+            keyAlias = (project.findProperty("android.debugKeystore.alias") as? String)
+                ?: System.getenv("SCRCPYBAR_KEY_ALIAS")
+                ?: "scrcpybar-debug"
+            keyPassword = signingKeyPass
         }
     }
 
@@ -38,7 +48,7 @@ android {
             signingConfig = signingConfigs.getByName("sharedDebug")
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.AspNetCore.Builder;
@@ -21,6 +22,7 @@ public sealed class TrayApp : ApplicationContext
     private readonly WebApplication _app;
     private readonly Task _hostStart;
     private readonly NotifyIcon _tray;
+    private readonly System.Windows.Forms.Timer _ping;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(3) };
 
     public TrayApp(WebApplication app, Task hostStart)
@@ -88,8 +90,8 @@ public sealed class TrayApp : ApplicationContext
                 ToolTipIcon.Info);
         }, TaskScheduler.FromCurrentSynchronizationContext());
 
-        var ping = new System.Windows.Forms.Timer { Interval = 4000 };
-        ping.Tick += async (_, _) =>
+        _ping = new System.Windows.Forms.Timer { Interval = 4000 };
+        _ping.Tick += async (_, _) =>
         {
             try
             {
@@ -105,7 +107,7 @@ public sealed class TrayApp : ApplicationContext
                 _tray.Text = "ScrcpyBar — офлайн";
             }
         };
-        ping.Start();
+        _ping.Start();
 
         // First run (or the widget is gone): offer the one-window setup.
         if (!SetupResources.IsSetupDone() && !SetupResources.IsWidgetInstalled())
@@ -142,10 +144,32 @@ public sealed class TrayApp : ApplicationContext
 
     protected override void ExitThreadCore()
     {
+        // Do not block the WinForms UI thread waiting for the host: that deadlocks
+        // shutdown until the timeout expires. Fire the stop off-thread instead.
         try
         {
+            _ping.Stop();
+            _ping.Dispose();
             _tray.Visible = false;
-            _app.StopAsync().Wait(TimeSpan.FromSeconds(5));
+            _tray.Dispose();
+            _http.Dispose();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var stop = _app.StopAsync();
+                    var done = await Task.WhenAny(stop, Task.Delay(TimeSpan.FromSeconds(5)));
+                    if (done != stop)
+                    {
+                        // Host is stuck; the process exit will tear it down.
+                        return;
+                    }
+                    await stop;
+                }
+                catch
+                {
+                }
+            });
         }
         catch
         {
@@ -206,6 +230,19 @@ public sealed class TrayApp : ApplicationContext
             LineAlignment = StringAlignment.Center
         };
         g.DrawString("♪", font, fg, new RectangleF(0, 0, 32, 32), format);
-        return Icon.FromHandle(bmp.GetHicon());
+        // GetHicon() returns an unmanaged handle that must be destroyed.
+        // Clone the icon so we own a managed copy and destroy the handle.
+        IntPtr handle = bmp.GetHicon();
+        try
+        {
+            return (Icon)Icon.FromHandle(handle).Clone();
+        }
+        finally
+        {
+            DestroyIcon(handle);
+        }
     }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr handle);
 }

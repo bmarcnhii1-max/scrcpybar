@@ -126,15 +126,16 @@ class MiniHttpServerTest {
     }
 
     @Test
-    fun `bearer token and query token are both accepted`() {
+    fun `bearer token is accepted and query token is rejected`() {
         val withHeader = rawRequest(
             "GET /echo HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer abc123\r\n" +
                 "Connection: close\r\n\r\n"
         )
         assertEquals("abc123", withHeader.json().getString("auth"))
 
+        // Query-string tokens leak into logs: they must not authenticate.
         val withQuery = rawRequest("GET /echo?token=xyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        assertEquals("xyz", withQuery.json().getString("auth"))
+        assertTrue(withQuery.json().isNull("auth"))
     }
 
     @Test

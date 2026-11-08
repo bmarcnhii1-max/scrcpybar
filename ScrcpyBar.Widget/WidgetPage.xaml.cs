@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.Data.Json;
 using Windows.Foundation;
+using Windows.Storage;
 using Windows.UI;
 
 using Windows.UI.Xaml;
@@ -23,7 +25,27 @@ namespace ScrcpyBar.Widget
         private XboxGameBarWidget _widget;
         private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
         private readonly DispatcherTimer _timer = new DispatcherTimer();
-        private const string BaseApi = "http://127.0.0.1:39281";
+        // Configurable bridge address (LocalSettings "BridgeBaseUrl"), localhost default.
+        private static string BaseApi
+        {
+            get
+            {
+                try
+                {
+                    var v = ApplicationData.Current.LocalSettings.Values["BridgeBaseUrl"]?.ToString();
+                    if (!string.IsNullOrWhiteSpace(v) && (v.StartsWith("http://127.0.0.1", StringComparison.Ordinal) || v.StartsWith("http://localhost", StringComparison.Ordinal)))
+                    {
+                        return v.TrimEnd('/');
+                    }
+                }
+                catch { }
+                return "http://127.0.0.1:39281";
+            }
+        }
+        private CancellationTokenSource _cts = new CancellationTokenSource();
+        private bool _fetchInFlight;
+        private bool _subscribed;
+        private readonly Dictionary<FrameworkElement, Storyboard> _animations = new Dictionary<FrameworkElement, Storyboard>();
         // Segoe MDL2 Assets private-use codepoints for the transport glyphs.
         private static readonly string GlyphPlay = ((char)0xE768).ToString();
         private static readonly string GlyphPause = ((char)0xE769).ToString();
@@ -83,7 +105,14 @@ namespace ScrcpyBar.Widget
             this.InitializeComponent();
 
             _timer.Interval = TimeSpan.FromSeconds(1);
-            _timer.Tick += async (s, e) => await FetchTrackAsync();
+            _timer.Tick += async (s, e) =>
+            {
+                if (_fetchInFlight)
+                {
+                    return;
+                }
+                await FetchTrackAsync();
+            };
         }
 
         private void OnCompositionRendering(object sender, object e)
@@ -130,8 +159,15 @@ namespace ScrcpyBar.Widget
                 _widget = new XboxGameBarWidget(widgetArgs, Window.Current.CoreWindow, Frame);
             }
 
+            _cts?.Dispose();
+            _cts = new CancellationTokenSource();
             _timer.Start();
-            CompositionTarget.Rendering += OnCompositionRendering;
+            if (!_subscribed)
+            {
+                CompositionTarget.Rendering += OnCompositionRendering;
+                _subscribed = true;
+            }
+
             _ = FetchTrackAsync();
             // The bridge may have resolved the lyrics since the last attempt (restart, backoff
             // expired), so opening the panel re-asks instead of sticking to the old failure.
@@ -144,14 +180,43 @@ namespace ScrcpyBar.Widget
         protected override void OnNavigatedFrom(NavigationEventArgs e)
         {
             _timer.Stop();
-            CompositionTarget.Rendering -= OnCompositionRendering;
+            if (_subscribed)
+            {
+                CompositionTarget.Rendering -= OnCompositionRendering;
+                _subscribed = false;
+            }
+
+            _cts?.Cancel();
+            foreach (var storyboard in _animations.Values)
+            {
+                storyboard.Stop();
+            }
+            _animations.Clear();
         }
+
+        // --- safe JSON access -------------------------------------------------
+        // GetNamedBoolean/String/Number throw on type mismatch; a bridge that sends
+        // null where a number is expected must not look like "Мост офлайн".
+        private static bool JBool(JsonObject json, string name, bool fallback = false)
+            => json.TryGetValue(name, out var v) && v.ValueType == JsonValueType.Boolean ? v.GetBoolean() : fallback;
+
+        private static string JString(JsonObject json, string name, string fallback = "")
+            => json.TryGetValue(name, out var v) && v.ValueType == JsonValueType.String ? v.GetString() : fallback;
+
+        private static double JNumber(JsonObject json, string name, double fallback = 0)
+            => json.TryGetValue(name, out var v) && v.ValueType == JsonValueType.Number ? v.GetNumber() : fallback;
 
         private async Task FetchTrackAsync()
         {
+            if (_fetchInFlight)
+            {
+                return;
+            }
+
+            _fetchInFlight = true;
             try
             {
-                string payload = await GetUtf8StringAsync(_http, $"{BaseApi}/api/track");
+                string payload = await GetUtf8StringAsync(_http, $"{BaseApi}/api/track", _cts.Token);
                 if (JsonObject.TryParse(payload, out JsonObject json))
                 {
                     ApplyTrackData(json);
@@ -165,15 +230,27 @@ namespace ScrcpyBar.Widget
                     _ = FetchLyricsAsync();
                 }
             }
+            catch (TaskCanceledException) when (_cts.IsCancellationRequested)
+            {
+            }
             catch
             {
-                StatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 239, 68, 68)); // Red
-                StatusText.Text = "Мост офлайн";
-                TrackTitleText.Text = "Служба не запущена";
-                TrackArtistText.Text = "Запусти ScrcpyBar.Bridge";
-                TrackAppText.Text = "--";
+                if (_cts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (StatusDot != null) StatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 239, 68, 68)); // Red
+                if (StatusText != null) StatusText.Text = "Мост офлайн";
+                if (TrackTitleText != null) TrackTitleText.Text = "Служба не запущена";
+                if (TrackArtistText != null) TrackArtistText.Text = "Запусти ScrcpyBar.Bridge";
+                if (TrackAppText != null) TrackAppText.Text = "--";
                 ClearCover();
-                MusicIcon.Foreground = new SolidColorBrush(Color.FromArgb(255, 107, 114, 128));
+                if (MusicIcon != null) MusicIcon.Foreground = new SolidColorBrush(Color.FromArgb(255, 107, 114, 128));
+            }
+            finally
+            {
+                _fetchInFlight = false;
             }
         }
 
@@ -185,17 +262,27 @@ namespace ScrcpyBar.Widget
         /// `GetStringAsync` turned every Cyrillic track title into mojibake. Decoding the bytes
         /// explicitly removes the only step that could re-encode the payload.
         /// </summary>
-        private static async Task<string> GetUtf8StringAsync(HttpClient client, string url)
+        private static async Task<string> GetUtf8StringAsync(HttpClient client, string url, CancellationToken ct = default)
         {
-            using (var response = await client.GetAsync(new Uri(url)))
+            using (var response = await client.GetAsync(new Uri(url), ct))
             {
-                return await GetUtf8StringAsync(response);
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw new InvalidOperationException("HTTP " + (int)response.StatusCode);
+                }
+
+                return await GetUtf8StringAsync(response, ct);
             }
         }
 
-        private static async Task<string> GetUtf8StringAsync(HttpResponseMessage response)
+        private static async Task<string> GetUtf8StringAsync(HttpResponseMessage response, CancellationToken ct = default)
         {
             byte[] bytes = await response.Content.ReadAsByteArrayAsync();
+            if (bytes.Length > 5 * 1024 * 1024)
+            {
+                throw new InvalidOperationException("Response too large");
+            }
+
             return new UTF8Encoding(false).GetString(bytes);
         }
 
@@ -224,13 +311,13 @@ namespace ScrcpyBar.Widget
 
         private void ApplyTrackData(JsonObject json)
         {
-            bool connected = json.GetNamedBoolean("connected", false);
-            bool hasTrack = json.GetNamedBoolean("hasTrack", false);
-            string title = json.GetNamedString("title", "");
-            string artist = json.GetNamedString("artist", "");
-            string appName = json.GetNamedString("appName", "");
-            _isPlaying = json.GetNamedBoolean("isPlaying", false);
-            double volume = json.GetNamedNumber("volumeCurrent", 0);
+            bool connected = JBool(json, "connected", false);
+            bool hasTrack = JBool(json, "hasTrack", false);
+            string title = JString(json, "title", "");
+            string artist = JString(json, "artist", "");
+            string appName = JString(json, "appName", "");
+            _isPlaying = JBool(json, "isPlaying", false);
+            double volume = JNumber(json, "volumeCurrent", 0);
 
             if (!connected)
             {
@@ -301,16 +388,16 @@ namespace ScrcpyBar.Widget
 
         private async Task RefreshCoverAsync(JsonObject json)
         {
-            if (!json.GetNamedBoolean("hasTrack", false))
+            if (!JBool(json, "hasTrack", false))
             {
                 ClearCover();
                 return;
             }
 
-            string albumArtPath = json.GetNamedString("albumArtPath", "");
+            string albumArtPath = JString(json, "albumArtPath", "");
             string key = string.IsNullOrWhiteSpace(albumArtPath)
                 ? ""
-                : $"{albumArtPath}|{json.GetNamedString("title", "")}|{json.GetNamedString("artist", "")}";
+                : $"{albumArtPath}|{JString(json, "title", "")}|{JString(json, "artist", "")}";
 
             if (_coverLoaded && key.Length > 0 && key == _coverKey)
             {
@@ -331,17 +418,18 @@ namespace ScrcpyBar.Widget
 
             try
             {
-                var response = await _http.GetAsync(new Uri($"{BaseApi}/api/cover?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}"));
-                if (!response.IsSuccessStatusCode)
+                using (var response = await _http.GetAsync(new Uri($"{BaseApi}/api/cover?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}"), _cts.Token))
                 {
-                    return;
-                }
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        return;
+                    }
 
-                byte[] bytes = await response.Content.ReadAsByteArrayAsync();
-                if (bytes.Length == 0 || _coverKey != key)
-                {
-                    return;
-                }
+                    byte[] bytes = await response.Content.ReadAsByteArrayAsync();
+                    if (bytes.Length == 0 || bytes.Length > 10 * 1024 * 1024 || _coverKey != key)
+                    {
+                        return;
+                    }
 
                 var bitmap = new Windows.UI.Xaml.Media.Imaging.BitmapImage();
                 using (var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream())
@@ -364,6 +452,7 @@ namespace ScrcpyBar.Widget
                 MusicIcon.Visibility = Visibility.Collapsed;
                 _coverLoaded = true;
                 FadeIn(CoverImage, 0, 1, 320);
+                }
             }
             catch
             {
@@ -398,7 +487,12 @@ namespace ScrcpyBar.Widget
 
         private void LyricsToggle_Click(object sender, RoutedEventArgs e)
         {
-            _lyricsEnabled = !_lyricsEnabled;
+            SetLyricsEnabled(!_lyricsEnabled);
+        }
+
+        private void SetLyricsEnabled(bool enabled)
+        {
+            _lyricsEnabled = enabled;
             LyricsToggleBtn.Background = _lyricsEnabled
                 ? new SolidColorBrush(Color.FromArgb(255, 16, 124, 65))
                 : new SolidColorBrush(Color.FromArgb(255, 21, 255, 255));
@@ -415,6 +509,41 @@ namespace ScrcpyBar.Widget
                 TrackLyricsKey(!string.IsNullOrWhiteSpace(_currentTitle), _currentTitle, _currentArtist);
                 UpdateKaraoke();
             }
+        }
+
+        /// <summary>Persists the panel state across suspend/termination.</summary>
+        internal void PersistLyrics()
+        {
+            try
+            {
+                var values = ApplicationData.Current.LocalSettings.Values;
+                values["LyricsEnabled"] = _lyricsEnabled;
+                values["LyricsRu"] = _lyricsRu;
+            }
+            catch { }
+        }
+
+        /// <summary>Restores the persisted panel state.</summary>
+        internal void RestoreLyrics()
+        {
+            try
+            {
+                var values = ApplicationData.Current.LocalSettings.Values;
+                if (values.TryGetValue("LyricsRu", out var ru) && ru is bool)
+                {
+                    _lyricsRu = (bool)ru;
+                }
+
+                if (values.TryGetValue("LyricsEnabled", out var en) && en is bool && (bool)en)
+                {
+                    SetLyricsEnabled(true);
+                }
+                else if (values.TryGetValue("LyricsEnabled", out var en2) && en2 is bool && !(bool)en2)
+                {
+                    SetLyricsEnabled(false);
+                }
+            }
+            catch { }
         }
 
         /// <summary>Fetches lyrics again whenever the song changes while the panel is open.</summary>
@@ -482,20 +611,27 @@ namespace ScrcpyBar.Widget
                         query.Append("&durationMs=").Append((long)Math.Round(_durationSeconds * 1000));
                     }
                 }
-                string payload = await GetUtf8StringAsync(_lyricsHttp, $"{BaseApi}/api/lyrics{query}");
+                string payload = await GetUtf8StringAsync(_lyricsHttp, $"{BaseApi}/api/lyrics{query}", _cts.Token);
                 if (!JsonObject.TryParse(payload, out JsonObject json))
                 {
-                    LyricsStatus.Text = "Слова недоступны";
-                    _lyricsUnavailable = true;
+                    if (requestedKey == _lyricsKey)
+                    {
+                        LyricsStatus.Text = "Слова недоступны";
+                        _lyricsUnavailable = true;
+                    }
+                    else
+                    {
+                        _lyricsFetchPending = true;
+                    }
                     return;
                 }
 
-                bool found = json.GetNamedBoolean("ok", false);
-                bool instrumental = json.GetNamedBoolean("instrumental", false);
-                bool synced = json.GetNamedBoolean("synced", false);
-                string plain = json.GetNamedString("plain", "");
-                string version = json.GetNamedString("version", "");
-                string source = json.GetNamedString("source", "lrclib");
+                bool found = JBool(json, "ok", false);
+                bool instrumental = JBool(json, "instrumental", false);
+                bool synced = JBool(json, "synced", false);
+                string plain = JString(json, "plain", "");
+                string version = JString(json, "version", "");
+                string source = JString(json, "source", "lrclib");
                 _lyricsUnavailable = !found && !instrumental;
 
             if (instrumental)
@@ -552,8 +688,8 @@ namespace ScrcpyBar.Widget
                         var lineObj = lineValue.GetObject();
                         var line = new LyricLine
                         {
-                            TimeMs = (long)lineObj.GetNamedNumber("timeMs", 0),
-                            Text = lineObj.GetNamedString("text", "")
+                            TimeMs = (long)JNumber(lineObj, "timeMs", 0),
+                            Text = JString(lineObj, "text", "")
                         };
                         if (lineObj.TryGetValue("words", out var wordsValue) && wordsValue.ValueType == JsonValueType.Array)
                         {
@@ -564,15 +700,15 @@ namespace ScrcpyBar.Widget
                                     continue;
                                 }
                                 var wordObj = wordValue.GetObject();
-                                string wordText = wordObj.GetNamedString("text", "");
+                                string wordText = JString(wordObj, "text", "");
                                 if (wordText.Length == 0)
                                 {
                                     continue;
                                 }
                                 line.Words.Add(new LyricWord
                                 {
-                                    TimeMs = (long)wordObj.GetNamedNumber("t", 0),
-                                    EndMs = (long)wordObj.GetNamedNumber("e", 0),
+                                    TimeMs = (long)JNumber(wordObj, "t", 0),
+                                    EndMs = (long)JNumber(wordObj, "e", 0),
                                     Text = wordText
                                 });
                             }
@@ -583,11 +719,12 @@ namespace ScrcpyBar.Widget
                 }
                 if (!usedStructured)
                 {
-                    string linesText = json.GetNamedString("linesText", "");
+                    string linesText = JString(json, "linesText", "");
                     if (!string.IsNullOrWhiteSpace(linesText))
                     {
-                        foreach (var raw in linesText.Split('\n'))
+                        foreach (var rawRaw in linesText.Split('\n'))
                         {
+                            string raw = rawRaw.TrimEnd('\r');
                             if (raw.Length == 0)
                             {
                                 continue;
@@ -608,6 +745,9 @@ namespace ScrcpyBar.Widget
                         }
                     }
                 }
+
+                // Bisssearch assumes ascending times: a malformed payload must not break it.
+                parsed.Sort((a, b) => a.TimeMs.CompareTo(b.TimeMs));
 
                 // The track may have changed while the lookup was running. In that case the
                 // result belongs to the old song and has to be thrown away.
@@ -637,10 +777,20 @@ namespace ScrcpyBar.Widget
                     UpdateKaraoke();
                 }
             }
+            catch (TaskCanceledException) when (_cts.IsCancellationRequested)
+            {
+            }
             catch
             {
-                LyricsStatus.Text = "Слова недоступны";
-                _lyricsUnavailable = true;
+                if (requestedKey == _lyricsKey)
+                {
+                    LyricsStatus.Text = "Слова недоступны";
+                    _lyricsUnavailable = true;
+                }
+                else
+                {
+                    _lyricsFetchPending = true;
+                }
             }
             finally
             {
@@ -927,6 +1077,11 @@ namespace ScrcpyBar.Widget
             }
 
             long positionMs = _lyrics[index].TimeMs;
+            if (positionMs < 0)
+            {
+                return;
+            }
+
             long durationMs = (long)Math.Round(_durationSeconds * 1000);
             if (positionMs >= durationMs)
             {
@@ -938,10 +1093,12 @@ namespace ScrcpyBar.Widget
                 var uri = new Uri($"{BaseApi}/api/seek-position?positionMs={positionMs}&durationMs={durationMs}");
                 using (var content = new StringContent(string.Empty))
                 {
-                    var response = await _seekHttp.PostAsync(uri, content);
-                    if (response.IsSuccessStatusCode)
+                    using (var response = await _seekHttp.PostAsync(uri, content, _cts.Token))
                     {
-                        await FetchTrackAsync();
+                        if (response.IsSuccessStatusCode)
+                        {
+                            await FetchTrackAsync();
+                        }
                     }
                 }
             }
@@ -953,18 +1110,25 @@ namespace ScrcpyBar.Widget
 
         private void UpdateProgress(JsonObject json)
         {
-            double durationSeconds = json.GetNamedNumber("durationMs", 0) / 1000.0;
-            double positionSeconds = json.GetNamedNumber("positionMs", 0) / 1000.0;
+            double durationSeconds = JNumber(json, "durationMs", 0) / 1000.0;
+            double positionSeconds = JNumber(json, "positionMs", 0) / 1000.0;
 
             if (durationSeconds <= 0)
             {
                 ProgressPanel.Visibility = Visibility.Collapsed;
                 _durationSeconds = 0;
+                _positionMs = 0;
+                _positionSeconds = 0;
+                _seekSeconds = 0;
+                _isSeeking = false;
+                if (PositionText != null) PositionText.Text = FormatTime(0);
+                if (DurationText != null) DurationText.Text = FormatTime(0);
+                UpdateSeekThumb();
                 return;
             }
 
             ProgressPanel.Visibility = Visibility.Visible;
-            TrackProgress.Maximum = Math.Max(1, durationSeconds);
+            TrackProgress.Maximum = Math.Max(durationSeconds, 0.1);
             _durationSeconds = durationSeconds;
             _positionMs = positionSeconds * 1000.0;
             _positionStampUtc = DateTime.UtcNow;
@@ -1015,7 +1179,15 @@ namespace ScrcpyBar.Widget
 
             _isSeeking = true;
             bool captured = SeekVisual.CapturePointer(e.Pointer);
-            UpdateSeekFromPointer(e);
+            if (!UpdateSeekFromPointer(e))
+            {
+                // Layout not ready: do not start a seek with a stale position.
+                _isSeeking = false;
+                SeekLog.Write("pointerPressed ignored: control not measured yet");
+                e.Handled = true;
+                return;
+            }
+
             SeekLog.Write($"pointerPressed id={e.Pointer.PointerId} inContact={e.Pointer.IsInContact} captured={captured} x={e.GetCurrentPoint(SeekVisual).Position.X:F1} width={SeekVisual.ActualWidth:F1} seek={_seekSeconds:F1}s");
             e.Handled = true;
         }
@@ -1062,13 +1234,15 @@ namespace ScrcpyBar.Widget
             await CompleteSeekAsync();
         }
 
-        /// <summary>Maps the pointer X inside the track onto a track position.</summary>
-        private void UpdateSeekFromPointer(PointerRoutedEventArgs e)
+        /// <summary>Maps the pointer X inside the track onto a track position.
+        /// Returns false when the drag cannot be mapped (not measured yet): the press
+        /// then must not start a seek, or CompleteSeekAsync sends a stale value.</summary>
+        private bool UpdateSeekFromPointer(PointerRoutedEventArgs e)
         {
             double width = SeekVisual.ActualWidth;
             if (width <= 0 || _durationSeconds <= 0)
             {
-                return;
+                return false;
             }
 
             var point = e.GetCurrentPoint(SeekVisual);
@@ -1078,6 +1252,7 @@ namespace ScrcpyBar.Widget
             TrackProgress.Value = _seekSeconds;
             PositionText.Text = FormatTime(_seekSeconds);
             UpdateSeekThumb();
+            return true;
         }
 
         private async Task CompleteSeekAsync()
@@ -1098,11 +1273,13 @@ namespace ScrcpyBar.Widget
                 {
                     // _seekHttp has the 10s timeout: a seek can take far longer than the 2s
                     // of the polling client, and a timeout here would hide an applied seek.
-                    var response = await _seekHttp.PostAsync(uri, content);
-                    SeekLog.Write($"seek response status={(int)response.StatusCode}");
-                    if (response.IsSuccessStatusCode)
+                    using (var response = await _seekHttp.PostAsync(uri, content, _cts.Token))
                     {
-                        await FetchTrackAsync();
+                        SeekLog.Write($"seek response status={(int)response.StatusCode}");
+                        if (response.IsSuccessStatusCode)
+                        {
+                            await FetchTrackAsync();
+                        }
                     }
                 }
             }
@@ -1118,39 +1295,26 @@ namespace ScrcpyBar.Widget
         /// </summary>
         private static class SeekLog
         {
-            private const string FileName = "widget.log";
             private static readonly object Gate = new object();
 
+            // Synchronous small append via System.IO: no WinRT async storage on the UI
+            // thread (which deadlocked), and the whole size-check + append happens
+            // under one lock (no TOCTOU between concurrent callers).
             public static void Write(string message)
             {
                 try
                 {
-                    var folder = Windows.Storage.ApplicationData.Current.LocalFolder;
-                    var file = folder.CreateFileAsync(FileName, Windows.Storage.CreationCollisionOption.OpenIfExists)
-                        .AsTask().GetAwaiter().GetResult();
-
-                    // Rotate like bridge.log does: an append-only diagnostics file would grow
-                    // forever on a machine that never clears app data.
-                    var props = file.GetBasicPropertiesAsync().AsTask().GetAwaiter().GetResult();
-                    if (props.Size > 1_000_000)
-                    {
-                        file.DeleteAsync(Windows.Storage.StorageDeleteOption.PermanentDelete)
-                            .AsTask().GetAwaiter().GetResult();
-                        file = folder.CreateFileAsync(FileName, Windows.Storage.CreationCollisionOption.OpenIfExists)
-                            .AsTask().GetAwaiter().GetResult();
-                    }
-
+                    string dir = Windows.Storage.ApplicationData.Current.LocalFolder.Path;
+                    string path = System.IO.Path.Combine(dir, "widget.log");
                     lock (Gate)
                     {
-                        // OpenStreamForWriteAsync leaves the stream at position 0 without
-                        // truncating, so every line used to overwrite the previous one and the
-                        // log ended up as overlapping fragments. Jump to the end instead.
-                        var stream = file.OpenStreamForWriteAsync().GetAwaiter().GetResult();
-                        stream.Seek(0, System.IO.SeekOrigin.End);
-                        using (var writer = new System.IO.StreamWriter(stream, new System.Text.UTF8Encoding(false)))
+                        var info = new System.IO.FileInfo(path);
+                        if (info.Exists && info.Length > 1_000_000)
                         {
-                            writer.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {message}");
+                            info.Delete();
                         }
+
+                        System.IO.File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} {message}\r\n", new System.Text.UTF8Encoding(false));
                     }
                 }
                 catch
@@ -1166,7 +1330,22 @@ namespace ScrcpyBar.Widget
                 seconds = 0;
             }
 
-            int total = (int)Math.Round(seconds);
+            long total = (long)Math.Round(seconds);
+            if (total < 0)
+            {
+                total = 0;
+            }
+
+            if (total > 35999)
+            {
+                total = 599;
+            }
+
+            if (total >= 3600)
+            {
+                return $"{total / 3600}:{(total % 3600) / 60:00}:{total % 60:00}";
+            }
+
             return $"{total / 60}:{total % 60:00}";
         }
 
@@ -1190,21 +1369,25 @@ namespace ScrcpyBar.Widget
             try
             {
                 bool want = !_isLiked.GetValueOrDefault(false);
-                var content = new StringContent(string.Empty);
-                var response = await _http.PostAsync(
-                    new Uri($"{BaseApi}/api/like?value={want.ToString().ToLowerInvariant()}"), content);
-                if (response.IsSuccessStatusCode)
+                using (var content = new StringContent(string.Empty))
                 {
-                    var body = await GetUtf8StringAsync(response);
-                    if (JsonObject.TryParse(body, out JsonObject json) &&
-                        json.TryGetValue("track", out var trackValue) &&
-                        trackValue.ValueType == JsonValueType.Object)
+                    using (var response = await _http.PostAsync(
+                        new Uri($"{BaseApi}/api/like?value={want.ToString().ToLowerInvariant()}"), content, _cts.Token))
                     {
-                        ApplyTrackData(trackValue.GetObject());
-                    }
-                    else
-                    {
-                        await FetchTrackAsync();
+                        if (response.IsSuccessStatusCode)
+                        {
+                            var body = await GetUtf8StringAsync(response, _cts.Token);
+                            if (JsonObject.TryParse(body, out JsonObject json) &&
+                                json.TryGetValue("track", out var trackValue) &&
+                                trackValue.ValueType == JsonValueType.Object)
+                            {
+                                ApplyTrackData(trackValue.GetObject());
+                            }
+                            else
+                            {
+                                await FetchTrackAsync();
+                            }
+                        }
                     }
                 }
             }
@@ -1246,14 +1429,18 @@ namespace ScrcpyBar.Widget
         {
             try
             {
-                var content = new StringContent(string.Empty);
-                var response = await _http.PostAsync(new Uri($"{BaseApi}/api/{endpoint}"), content);
-                if (response.IsSuccessStatusCode)
+                using (var content = new StringContent(string.Empty))
                 {
-                    var body = await GetUtf8StringAsync(response);
-                    if (JsonObject.TryParse(body, out JsonObject json))
+                    using (var response = await _http.PostAsync(new Uri($"{BaseApi}/api/{endpoint}"), content, _cts.Token))
                     {
-                        ApplyTrackData(json);
+                        if (response.IsSuccessStatusCode)
+                        {
+                            var body = await GetUtf8StringAsync(response, _cts.Token);
+                            if (JsonObject.TryParse(body, out JsonObject json))
+                            {
+                                ApplyTrackData(json);
+                            }
+                        }
                     }
                 }
             }

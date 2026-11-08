@@ -19,7 +19,11 @@
     <WindowsXamlEnableOverview>true</WindowsXamlEnableOverview>
     <AppxPackageSigningEnabled>true</AppxPackageSigningEnabled>
     <PackageCertificateKeyFile>ScrcpyBar_TestCert.pfx</PackageCertificateKeyFile>
-    <PackageCertificatePassword>1234</PackageCertificatePassword>
+    <!-- Local-only test certificate. Override the password via environment or
+         -p:PackageCertificatePassword; the default exists only so a fresh
+         clone builds out of the box and must never ship to users. -->
+    <PackageCertificatePassword Condition=" '$(PackageCertificatePassword)' == '' ">$(SCRCPYBAR_TEST_CERT_PASSWORD)</PackageCertificatePassword>
+    <PackageCertificatePassword Condition=" '$(PackageCertificatePassword)' == '' ">1234</PackageCertificatePassword>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'">
     <DebugSymbols>true</DebugSymbols>

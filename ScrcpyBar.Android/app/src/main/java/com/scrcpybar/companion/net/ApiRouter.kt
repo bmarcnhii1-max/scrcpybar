@@ -36,7 +36,8 @@ class ApiRouter(
     data class ServerStatus(val running: Boolean, val port: Int, val uptimeMs: Long, val error: String?)
 
     fun dispatch(request: HttpRequest): HttpResponse {
-        Log.d(TAG, "${request.method} ${request.target} from ${request.remoteAddress}")
+        // Never log the raw target: it may carry secrets in the query string.
+        Log.d(TAG, "${request.method} ${request.path} from ${request.remoteAddress}")
 
         if (request.method == "OPTIONS") return HttpResponse.noContent()
 
@@ -69,7 +70,7 @@ class ApiRouter(
                 put("port", status.port)
                 put("authRequired", prefs.authEnabled)
                 put("notificationListenerConnected", repository.isListenerConnected)
-                put("auth", "Authorization: Bearer <token> or ?token=<token>")
+                put("auth", "Authorization: Bearer <token>")
                 put("endpoints", JSONArray(listOf("GET /health", "GET /state", "POST /control", "GET /sessions", "GET /artwork")))
             }
         )
@@ -179,7 +180,7 @@ class ApiRouter(
 
     private fun authorized(request: HttpRequest): Boolean {
         if (!prefs.authEnabled) return true
-        val expected = prefs.token
+        val expected = prefs.existingToken() ?: return false
         val provided = request.accessToken()
         return provided != null && constantTimeEquals(expected, provided)
     }
@@ -206,10 +207,10 @@ class ApiRouter(
      * happened to be present would hide working endpoints from the bridge.
  */
     private fun artworkUrlFor(snapshot: MediaSnapshot): String? {
-        val base = NetworkUtils.baseUrl(context, prefs.advertisedPort) ?: return null
+        val base = NetworkUtils.baseUrl(context, prefs.advertisedPort)
         // The token deliberately stays out of the URL: query strings leak into logs and
         // intermediaries. Authenticated consumers send the Bearer header themselves.
-        return "$base/artwork?packageName=${snapshot.packageName}"
+        return "$base/artwork?packageName=${java.net.URLEncoder.encode(snapshot.packageName, "UTF-8")}"
     }
 
     private fun error(status: Int, message: String, supported: List<String> = emptyList()): HttpResponse =

@@ -43,9 +43,9 @@ class ScrcpyMediaListenerService : NotificationListenerService() {
             if (sbn.packageName == packageName) continue
             val notification = sbn.notification ?: continue
             val extras = notification.extras ?: continue
-            if (extras.containsKey(Notification.EXTRA_MEDIA_SESSION) ||
-                extras.containsKey(Notification.EXTRA_TITLE)
-            ) {
+            // Only media-style notifications: EXTRA_TITLE/EXTRA_TEXT on arbitrary
+            // notifications (messages, mail) must never leak over /state.
+            if (extras.containsKey(Notification.EXTRA_MEDIA_SESSION)) {
                 hints[sbn.packageName] = readHint(extras)
             }
         }

@@ -310,8 +310,12 @@ $pkg = Get-AppxPackage -Name ScrcpyBar.Widget -ErrorAction SilentlyContinue
 Check "widget registered" ($null -ne $pkg) "status=$(if ($pkg) { $pkg.Status } else { 'not installed' })"
 if ($pkg) { Check "widget package OK" ($pkg.Status -eq 'Ok') $pkg.PackageFullName }
 
-$exempt = (CheckNetIsolation.exe LoopbackExempt -s) 2>$null
-Check "loopback exemption" (($exempt -join "`n") -match [regex]::Escape($pkg.PackageFamilyName)) $pkg.PackageFamilyName
+if (-not $pkg) {
+    Check "loopback exemption" $false "widget not installed"
+} else {
+    $exempt = (CheckNetIsolation.exe LoopbackExempt -s) 2>$null
+    Check "loopback exemption" (($exempt -join "`n") -match [regex]::Escape($pkg.PackageFamilyName)) $pkg.PackageFamilyName
+}
 
 Write-Host ""
 Write-Host "================================" -ForegroundColor Cyan

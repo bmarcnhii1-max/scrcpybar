@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 using Windows.ApplicationModel;
 using Windows.ApplicationModel.Activation;
 using Windows.UI.Xaml;
@@ -13,11 +14,16 @@ namespace ScrcpyBar.Widget
         {
             this.UnhandledException += (s, e) =>
             {
+                // Must announce handling, otherwise the process still dies after
+                // the file write and the user loses context.
+                e.Handled = true;
                 try
                 {
-                    System.IO.File.WriteAllText(
-                        System.IO.Path.Combine(Windows.Storage.ApplicationData.Current.LocalFolder.Path, "crash.txt"),
-                        $"{e.Message}\n{e.Exception}\n{e.Exception?.StackTrace}");
+                    string path = System.IO.Path.Combine(Windows.Storage.ApplicationData.Current.LocalFolder.Path, "crash.txt");
+                    System.IO.File.AppendAllText(
+                        path,
+                        $"{DateTime.Now:O}\n{e.Message}\n{e.Exception}\n{e.Exception?.StackTrace}\n---\n",
+                        new System.Text.UTF8Encoding(false));
                 }
                 catch { }
             };
@@ -32,6 +38,11 @@ namespace ScrcpyBar.Widget
             {
                 rootFrame = new Frame();
                 Window.Current.Content = rootFrame;
+            }
+
+            if (e.PreviousExecutionState == ApplicationExecutionState.Terminated)
+            {
+                (rootFrame.Content as WidgetPage)?.RestoreLyrics();
             }
 
             if (rootFrame.Content == null)
@@ -63,18 +74,29 @@ namespace ScrcpyBar.Widget
                 }
 
                 rootFrame.Navigate(typeof(WidgetPage), widgetArgs);
-                Window.Current.Activate();
             }
-            else
-            {
-                base.OnActivated(args);
-            }
+
+            // Activation always needs a visible window: without Activate() a
+            // non-GameBar launch shows an empty window and never exits.
+            Window.Current.Activate();
         }
 
         private void OnSuspending(object sender, SuspendingEventArgs e)
         {
             var deferral = e.SuspendingOperation.GetDeferral();
-            deferral.Complete();
+            try
+            {
+                // Persist the panel state instead of dropping it on the floor.
+                if (Window.Current.Content is Frame frame && frame.Content is WidgetPage page)
+                {
+                    page.PersistLyrics();
+                }
+            }
+            catch { }
+            finally
+            {
+                deferral.Complete();
+            }
         }
     }
 }

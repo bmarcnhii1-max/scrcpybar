@@ -1,3 +1,6 @@
+using System;
+using System.IO;
+
 namespace ScrcpyBar.Bridge;
 
 /// <summary>
@@ -7,34 +10,36 @@ namespace ScrcpyBar.Bridge;
 /// </summary>
 public static class AppPaths
 {
-    public static string DataDir { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "ScrcpyBar");
+    public static string DataDir { get; } = ResolveDataDir();
+
+    private static string ResolveDataDir()
+    {
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string root = string.IsNullOrWhiteSpace(local)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ScrcpyBar")
+            : Path.Combine(local, "ScrcpyBar");
+        return Path.GetFullPath(root);
+    }
 
     public static string EnsureDataDir()
     {
-        try
-        {
-            Directory.CreateDirectory(DataDir);
-        }
-        catch
-        {
-        }
-
+        Directory.CreateDirectory(DataDir);
         return DataDir;
     }
 
     public static string DataSubDir(string name)
     {
-        var dir = Path.Combine(EnsureDataDir(), name);
-        try
+        if (string.IsNullOrWhiteSpace(name) ||
+            name.Contains("..", StringComparison.Ordinal) ||
+            Path.IsPathRooted(name) ||
+            name.Contains(Path.DirectorySeparatorChar) ||
+            name.Contains(Path.AltDirectorySeparatorChar))
         {
-            Directory.CreateDirectory(dir);
-        }
-        catch
-        {
+            throw new ArgumentException("Invalid directory name.", nameof(name));
         }
 
+        var dir = Path.Combine(EnsureDataDir(), name);
+        Directory.CreateDirectory(dir);
         return dir;
     }
 }

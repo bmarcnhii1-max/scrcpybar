@@ -39,8 +39,13 @@ public static class SetupResources
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-        using var file = File.Create(targetPath);
-        stream.CopyTo(file);
+        // Write to a temp file first so an interrupted extract never leaves a truncated payload.
+        string tmp = targetPath + ".tmp";
+        using (var file = File.Create(tmp))
+        {
+            stream.CopyTo(file);
+        }
+        File.Move(tmp, targetPath, overwrite: true);
         return true;
     }
 
@@ -89,6 +94,7 @@ public static class SetupResources
     {
         try
         {
+            // PackageManager has no IDisposable in the WinRT projection used here.
             var manager = new PackageManager();
             var packages = manager.FindPackagesForUser("", "ScrcpyBar.Widget");
             return packages != null && packages.Any();
@@ -252,10 +258,14 @@ public sealed class SetupForm : Form
             SetupResources.Extract("widget.cer", SetupResources.WidgetCerPath);
 
             string scriptPath = Path.Combine(AppPaths.DataSubDir("setup"), "install-widget.ps1");
+            // Quote for single-quoted PowerShell strings (' doubled) so $() cannot inject.
+            static string PsQuote(string path) => "'" + path.Replace("'", "''") + "'";
             string script =
                 "$ErrorActionPreference = 'Stop'\n" +
-                $"certutil.exe -addstore -f TrustedPeople \"{SetupResources.WidgetCerPath}\"\n" +
-                $"Add-AppxPackage -Path \"{SetupResources.WidgetMsixPath}\"\n" +
+                $"certutil.exe -addstore -f TrustedPeople {PsQuote(SetupResources.WidgetCerPath)}\n" +
+                "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n" +
+                $"Add-AppxPackage -Path {PsQuote(SetupResources.WidgetMsixPath)}\n" +
+                "if (-not (Get-AppxPackage -Name ScrcpyBar.Widget -ErrorAction SilentlyContinue)) { exit 1 }\n" +
                 $"CheckNetIsolation.exe LoopbackExempt -a \"-n={SetupResources.WidgetFamilyName}\"\n" +
                 "exit 0\n";
             File.WriteAllText(scriptPath, script);
@@ -274,7 +284,8 @@ public sealed class SetupForm : Form
                 throw new InvalidOperationException("не удалось запустить установщик");
             }
 
-            await process.WaitForExitAsync();
+            // Never wait forever: an unattended UAC prompt would otherwise hang the form.
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));
             if (process.ExitCode != 0)
             {
                 throw new InvalidOperationException($"установщик вышел с кодом {process.ExitCode}");
