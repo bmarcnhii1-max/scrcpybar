@@ -85,7 +85,11 @@ public class LyricsWarmupService : BackgroundService
 
     private async Task RetryUntilFoundAsync(string key, CancellationToken ct)
     {
-        while (key == _lastKey && !ct.IsCancellationRequested)
+        // Bounded: a track without lyrics used to force-refresh every provider
+        // every two minutes for as long as it played, because _lastKey is only
+        // updated by WarmAsync, which this loop blocks.
+        const int maxAttempts = 3;
+        for (int attempt = 0; attempt < maxAttempts && key == _lastKey && !ct.IsCancellationRequested; attempt++)
         {
             try
             {
@@ -109,9 +113,19 @@ public class LyricsWarmupService : BackgroundService
                     return;
                 }
 
-                var result = await _lyrics.GetAsync(fresh.Title, fresh.Artist, fresh.DurationMs, forceRefresh: true, ct: ct);
-                if (result.Found)
+                // The track changed while waiting: stop. The outer poll loop
+                // picks the new track up instead of warming it from this stale key.
+                string freshKey = $"{fresh.PackageName}|{fresh.Title}|{fresh.Artist}";
+                if (freshKey != key)
                 {
+                    return;
+                }
+
+                var result = await _lyrics.GetAsync(fresh.Title, fresh.Artist, fresh.DurationMs, forceRefresh: true, ct: ct);
+                if (result.Found || result.Source != "unavailable")
+                {
+                    // Found, or a definitive answer (e.g. not on any provider):
+                    // retrying only re-hits throttled providers for nothing.
                     return;
                 }
             }

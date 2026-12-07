@@ -69,6 +69,10 @@ public class LyricsService
     };
     private readonly ConcurrentDictionary<string, DateTime> _lastAttemptAt = new(StringComparer.Ordinal);
 
+    /// <summary>Last failed RU-translation attempt per track: a failing translator must
+    /// not be re-hit on every 2s dashboard poll.</summary>
+    private readonly ConcurrentDictionary<string, DateTime> _translationAttempts = new(StringComparer.Ordinal);
+
     /// <summary>When a track may be retried after a failed lookup (throttle/network noise).</summary>
     private static readonly TimeSpan FailedRetryInterval = TimeSpan.FromMinutes(2);
 
@@ -104,7 +108,7 @@ public class LyricsService
         // Russian translation rides on top of the resolved lyrics.
         if (string.Equals(lang, "ru", StringComparison.OrdinalIgnoreCase))
         {
-            return await GetTranslatedAsync(rawTitle, rawArtist, durationMs, forceRefresh);
+            return await GetTranslatedAsync(rawTitle, rawArtist, durationMs, forceRefresh, ct);
         }
 
         string cleanTitle = Clean(rawTitle);
@@ -218,7 +222,7 @@ public class LyricsService
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
-                await File.WriteAllTextAsync(cachePath, Serialize(fetched), ct);
+                await WriteTextAtomicAsync(cachePath, Serialize(fetched), ct);
                 TrimDiskCache();
             }
             catch (OperationCanceledException)
@@ -248,19 +252,33 @@ public class LyricsService
         }
     }
 
+    /// <summary>Writes via a temp file + atomic replace so a crash mid-write cannot
+    /// leave a truncated .lyrics file that later lookups trust via File.Exists.</summary>
+    private static async Task WriteTextAtomicAsync(string path, string content, CancellationToken ct = default)
+    {
+        string tmp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+        await File.WriteAllTextAsync(tmp, content, ct);
+        File.Move(tmp, path, overwrite: true);
+    }
+
     private void TrimDiskCache()
     {
         try
         {
             string dir = AppPaths.DataSubDir(CacheDirectoryName);
-            var files = new DirectoryInfo(dir).GetFiles("*.lyrics").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+            // Ascending: evict the oldest files first (the byte-budget pass used to
+            // delete the newest lyrics and kept stale ones).
+            var files = new DirectoryInfo(dir).GetFiles("*.lyrics").OrderBy(f => f.LastWriteTimeUtc).ToList();
             long total = files.Sum(f => f.Length);
-            foreach (var file in files.Skip(500).Concat(files.Where(f => total > 50L * 1024 * 1024)))
+            int removeByCount = Math.Max(0, files.Count - 500);
+            for (int i = 0; i < files.Count && (i < removeByCount || total > 50L * 1024 * 1024); i++)
             {
+                var file = files[i];
                 try
                 {
-                    total -= file.Length;
+                    long length = file.Length;
                     file.Delete();
+                    total -= length;
                 }
                 catch
                 {
@@ -293,9 +311,9 @@ public class LyricsService
     /// Russian translation of resolved lyrics, cached separately. Lines keep their
     /// timings; word timings are dropped so the fill degrades to linear.
     /// </summary>
-    private async Task<LyricsResult> GetTranslatedAsync(string rawTitle, string rawArtist, long durationMs, bool forceRefresh)
+    private async Task<LyricsResult> GetTranslatedAsync(string rawTitle, string rawArtist, long durationMs, bool forceRefresh, CancellationToken ct = default)
     {
-        var baseResult = await GetAsync(rawTitle, rawArtist, durationMs, forceRefresh);
+        var baseResult = await GetAsync(rawTitle, rawArtist, durationMs, forceRefresh, ct: ct);
         if (!baseResult.Found || baseResult.Lines.Count == 0 || LooksRussian(baseResult.Lines))
         {
             return baseResult;
@@ -312,7 +330,7 @@ public class LyricsService
         {
             try
             {
-                var disk = ParseCached(await File.ReadAllTextAsync(tpath), tkey);
+                var disk = ParseCached(await File.ReadAllTextAsync(tpath, ct), tkey);
                 if (disk.Found)
                 {
                     _memory[tkey] = new CachedLyrics(disk, DateTime.UtcNow);
@@ -325,11 +343,21 @@ public class LyricsService
             }
         }
 
-        var translated = await TranslateLinesAsync(baseResult.Lines.Select(line => line.Text).ToList());
+        // Only successful translations were cached before: while the dashboard polls
+        // every 2s a failing translator got two outbound requests per poll.
+        if (!forceRefresh && _translationAttempts.TryGetValue(tkey, out var lastTry) &&
+            DateTime.UtcNow - lastTry < TimeSpan.FromMinutes(2))
+        {
+            return baseResult;
+        }
+        _translationAttempts[tkey] = DateTime.UtcNow;
+
+        var translated = await TranslateLinesAsync(baseResult.Lines.Select(line => line.Text).ToList(), ct);
         if (translated == null)
         {
             return baseResult;
         }
+        _translationAttempts.TryRemove(tkey, out _);
 
         var result = baseResult with
         {
@@ -344,7 +372,7 @@ public class LyricsService
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(tpath)!);
-            await File.WriteAllTextAsync(tpath, Serialize(result));
+            await WriteTextAtomicAsync(tpath, Serialize(result), ct);
         }
         catch (Exception ex)
         {
@@ -375,17 +403,17 @@ public class LyricsService
 
     /// <summary>Machine translation via the unofficial Google endpoint, batched. Null on failure.</summary>
     /// <summary>Machine translation, batched. Google first, MyMemory as fallback. Null on failure.</summary>
-    private async Task<List<string>?> TranslateLinesAsync(List<string> texts)
+    private async Task<List<string>?> TranslateLinesAsync(List<string> texts, CancellationToken ct = default)
     {
-        var viaGoogle = await TranslateGoogleAsync(texts);
+        var viaGoogle = await TranslateGoogleAsync(texts, ct);
         if (viaGoogle != null)
         {
             return viaGoogle;
         }
-        return await TranslateMyMemoryAsync(texts);
+        return await TranslateMyMemoryAsync(texts, ct);
     }
 
-    private async Task<List<string>?> TranslateGoogleAsync(List<string> texts)
+    private async Task<List<string>?> TranslateGoogleAsync(List<string> texts, CancellationToken ct = default)
     {
         var translated = new List<string>();
         foreach (string chunkRaw in ChunkLines(texts, 3500))
@@ -407,7 +435,7 @@ public class LyricsService
                     }
                 }
                 return sb.ToString();
-            });
+            }, ct);
             if (blob == null)
             {
                 return null;
@@ -422,7 +450,7 @@ public class LyricsService
         return translated.Count == texts.Count ? translated : null;
     }
 
-    private async Task<List<string>?> TranslateMyMemoryAsync(List<string> texts)
+    private async Task<List<string>?> TranslateMyMemoryAsync(List<string> texts, CancellationToken ct = default)
     {
         // MyMemory needs an explicit source language and ~450 chars per request:
         // English-only fallback for when Google throttles us.
@@ -448,7 +476,7 @@ public class LyricsService
                     return null;
                 }
                 return text.GetString() ?? "";
-            });
+            }, ct);
             if (string.IsNullOrWhiteSpace(blob) || blob.Contains("QUERY LENGTH LIMIT"))
             {
                 return null;
@@ -505,16 +533,16 @@ public class LyricsService
         return letters == 0 || ascii * 10 >= letters * 7;
     }
 
-    private async Task<string?> TranslateFetchAsync(string url, Func<string, string?> parse)
+    private async Task<string?> TranslateFetchAsync(string url, Func<string, string?> parse, CancellationToken ct = default)
     {
         try
         {
-            using var response = await _http.GetAsync(url);
+            using var response = await _http.GetAsync(url, ct);
             if (!response.IsSuccessStatusCode)
             {
                 return null;
             }
-            string body = await response.Content.ReadAsStringAsync();
+            string body = await response.Content.ReadAsStringAsync(ct);
             try
             {
                 return parse(body);
@@ -523,6 +551,10 @@ public class LyricsService
             {
                 return null;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -693,7 +725,7 @@ public class LyricsService
                 return WithEstimatedTiming(pinned, durationMs > 0 ? (int)(durationMs / 1000) : 0);
             }
 
-            var core = await FetchCoreAsync(rawTitle, rawArtist, title, artist, durationMs);
+            var core = await FetchCoreAsync(rawTitle, rawArtist, title, artist, durationMs, ct);
 
             // YouTube-style "Artist - Title" in the title field with a channel name
             // as the artist ("Saint"): when the straight lookup yields nothing
@@ -701,7 +733,7 @@ public class LyricsService
             if ((core.Lines.Count == 0) &&
                 TrySplitArtistTitle(rawTitle, rawArtist, out var splitTitle, out var splitArtist))
             {
-                var retry = await FetchCoreAsync(splitTitle, splitArtist, Clean(splitTitle), Clean(splitArtist), durationMs);
+                var retry = await FetchCoreAsync(splitTitle, splitArtist, Clean(splitTitle), Clean(splitArtist), durationMs, ct);
                 if (retry.Found && retry.Lines.Count > 0)
                 {
                     return WithEstimatedTiming(retry, durationMs > 0 ? (int)(durationMs / 1000) : 0);
@@ -709,6 +741,12 @@ public class LyricsService
             }
 
             return WithEstimatedTiming(core, durationMs > 0 ? (int)(durationMs / 1000) : 0);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Shutdown was requested: do not mask the cancellation as a cacheable "error"
+            // result (that also delayed host shutdown behind five provider timeouts).
+            throw;
         }
         catch (Exception ex)
         {
@@ -747,7 +785,7 @@ public class LyricsService
         return true;
     }
 
-    private async Task<LyricsResult> FetchCoreAsync(string rawTitle, string rawArtist, string title, string artist, long durationMs)
+    private async Task<LyricsResult> FetchCoreAsync(string rawTitle, string rawArtist, string title, string artist, long durationMs, CancellationToken ct = default)
     {
         int durationSeconds = durationMs > 0 ? (int)(durationMs / 1000) : 0;
 
@@ -775,7 +813,7 @@ public class LyricsService
                     return null; // identical to the previous request
                 }
 
-                var (ok, result) = await GetJsonAsync("lrclib", LrclibApiBase + path);
+                var (ok, result) = await GetJsonAsync("lrclib", LrclibApiBase + path, ct);
                 if (!ok)
                 {
                     return null;
@@ -819,7 +857,7 @@ public class LyricsService
             string trackQuery = Uri.EscapeDataString(title);
             string artistQuery = Uri.EscapeDataString(artist);
             var (searchOk, searchResult) = await GetJsonAsync("lrclib",
-                LrclibApiBase + $"/search?track_name={trackQuery}&artist_name={artistQuery}");
+                LrclibApiBase + $"/search?track_name={trackQuery}&artist_name={artistQuery}", ct);
             if (!searchOk || searchResult.ValueKind != JsonValueKind.Array ||
                 !searchResult.EnumerateArray().Any())
             {
@@ -827,7 +865,7 @@ public class LyricsService
             }
             if (!searchOk && !IsPaused("lrclib"))
             {
-                (searchOk, searchResult) = await GetJsonAsync("lrclib", LrclibApiBase + $"/search?q={trackQuery}");
+                (searchOk, searchResult) = await GetJsonAsync("lrclib", LrclibApiBase + $"/search?q={trackQuery}", ct);
                 if (!searchOk || searchResult.ValueKind != JsonValueKind.Array)
                 {
                     searchOk = false;
@@ -851,10 +889,10 @@ public class LyricsService
 
         var providers = new List<Func<Task<LyricsResult?>>>
         {
-            () => FetchLrcredAsync(rawTitle, rawArtist, title, artist, durationSeconds),
-            () => FetchBetterLyricsAsync(rawTitle, rawArtist, durationSeconds),
-            () => FetchLrcmuxAsync(rawTitle, rawArtist, title, artist, durationSeconds),
-            () => FetchSyncLrcAsync(rawTitle, rawArtist, title, artist, durationSeconds),
+            () => FetchLrcredAsync(rawTitle, rawArtist, title, artist, durationSeconds, ct),
+            () => FetchBetterLyricsAsync(rawTitle, rawArtist, durationSeconds, ct),
+            () => FetchLrcmuxAsync(rawTitle, rawArtist, title, artist, durationSeconds, ct),
+            () => FetchSyncLrcAsync(rawTitle, rawArtist, title, artist, durationSeconds, ct),
             FetchLrclibAsync,
         };
         // Shuffle the order on every lookup to spread the load across backends.
@@ -872,6 +910,10 @@ public class LyricsService
             try
             {
                 result = await fetch();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -1381,7 +1423,7 @@ public class LyricsService
     /// Kugou endpoint (LRC text, never needs a key) is tried next. Returns null when this
     /// provider has no answer and lrclib should be tried.
     /// </summary>
-    private async Task<LyricsResult?> FetchBetterLyricsAsync(string rawTitle, string rawArtist, int durationSeconds)
+    private async Task<LyricsResult?> FetchBetterLyricsAsync(string rawTitle, string rawArtist, int durationSeconds, CancellationToken ct = default)
     {
         const string provider = "better-lyrics";
         if (string.IsNullOrWhiteSpace(rawTitle) || IsPaused(provider))
@@ -1396,7 +1438,7 @@ public class LyricsService
         string d = durationSeconds > 0 ? durationSeconds.ToString(CultureInfo.InvariantCulture) : "";
 
         // Main endpoint: best timing, but uncached queries need an API key we do not have.
-        var main = await GetBetterLyricsAsync($"/getLyrics?s={s}&a={a}&al=&d={d}");
+        var main = await GetBetterLyricsAsync($"/getLyrics?s={s}&a={a}&al=&d={d}", ct);
         if (main.Unavailable)
         {
             return new LyricsResult(false, false, "", new List<LyricLine>(), "unavailable");
@@ -1412,7 +1454,7 @@ public class LyricsService
             // 200 with no usable lines: the Kugou twin uses different cache keys, try it.
         }
 
-        var kugou = await GetBetterLyricsAsync($"/kugou/getLyrics?s={s}&a={a}&al=&d={d}");
+        var kugou = await GetBetterLyricsAsync($"/kugou/getLyrics?s={s}&a={a}&al=&d={d}", ct);
         if (kugou.Unavailable)
         {
             return new LyricsResult(false, false, "", new List<LyricLine>(), "unavailable");
@@ -1437,7 +1479,7 @@ public class LyricsService
     /// its API-key wall. search.json finds the ISRC, then /s/{isrc}.ttml (word timing) or
     /// .lrc is fetched. Free and keyless.
     /// </summary>
-    private async Task<LyricsResult?> FetchLrcredAsync(string rawTitle, string rawArtist, string title, string artist, int durationSeconds)
+    private async Task<LyricsResult?> FetchLrcredAsync(string rawTitle, string rawArtist, string title, string artist, int durationSeconds, CancellationToken ct = default)
     {
         const string provider = "lrc.red";
         if (string.IsNullOrWhiteSpace(rawTitle) || IsPaused(provider))
@@ -1448,7 +1490,7 @@ public class LyricsService
         }
 
         var (searchOk, search) = await GetJsonAsync(provider,
-            "https://lrc.red/search.json?q=" + Uri.EscapeDataString(Clean(rawTitle) + " " + Clean(rawArtist)));
+            "https://lrc.red/search.json?q=" + Uri.EscapeDataString(Clean(rawTitle) + " " + Clean(rawArtist)), ct);
         if (!searchOk || search.ValueKind != JsonValueKind.Object ||
             !search.TryGetProperty("hits", out var hits) || hits.ValueKind != JsonValueKind.Array)
         {
@@ -1534,7 +1576,7 @@ public class LyricsService
         string hitAlbumFinal = best.TryGetProperty("album", out var ta) && ta.ValueKind == JsonValueKind.String ? ta.GetString() ?? "" : "";
         string version = ExtractVersionLabel(hitTitleFinal, hitAlbumFinal);
 
-        var (ttmlOk, ttml) = await GetTextAsync(provider, "https://lrc.red/s/" + Uri.EscapeDataString(isrc) + ".ttml");
+        var (ttmlOk, ttml) = await GetTextAsync(provider, "https://lrc.red/s/" + Uri.EscapeDataString(isrc) + ".ttml", ct);
         if (ttmlOk)
         {
             var lines = ParseTtml(ttml);
@@ -1547,7 +1589,7 @@ public class LyricsService
         {
             return new LyricsResult(false, false, "", new List<LyricLine>(), "unavailable");
         }
-        var (lrcOk, lrc) = await GetTextAsync(provider, "https://lrc.red/s/" + Uri.EscapeDataString(isrc) + ".lrc");
+        var (lrcOk, lrc) = await GetTextAsync(provider, "https://lrc.red/s/" + Uri.EscapeDataString(isrc) + ".lrc", ct);
         if (lrcOk)
         {
             var lines = ParseLrc(lrc);
@@ -1568,7 +1610,7 @@ public class LyricsService
     /// lrcmux (https://lrcmux-api.fly.dev): fan-out aggregator over public providers.
     /// JSON with level=word carries per-word timings when the upstream has them.
     /// </summary>
-    private async Task<LyricsResult?> FetchLrcmuxAsync(string rawTitle, string rawArtist, string title, string artist, int durationSeconds)
+    private async Task<LyricsResult?> FetchLrcmuxAsync(string rawTitle, string rawArtist, string title, string artist, int durationSeconds, CancellationToken ct = default)
     {
         const string provider = "lrcmux";
         if (string.IsNullOrWhiteSpace(rawTitle) || IsPaused(provider))
@@ -1582,7 +1624,7 @@ public class LyricsService
                      "&title=" + Uri.EscapeDataString(Clean(rawTitle)) +
                      (durationSeconds > 0 ? "&duration=" + durationSeconds.ToString(CultureInfo.InvariantCulture) : "") +
                      "&level=word&format=json";
-        var (ok, element) = await GetJsonAsync(provider, url);
+        var (ok, element) = await GetJsonAsync(provider, url, ct);
         if (!ok || element.ValueKind != JsonValueKind.Object)
         {
             return IsPaused(provider)
@@ -1653,7 +1695,7 @@ public class LyricsService
     /// SyncLRC (https://api.synclrc.dev): JSON with synced/karaoke/plain lines. Cached
     /// queries are keyless; the service is occasionally down (503), then it is skipped.
     /// </summary>
-    private async Task<LyricsResult?> FetchSyncLrcAsync(string rawTitle, string rawArtist, string title, string artist, int durationSeconds)
+    private async Task<LyricsResult?> FetchSyncLrcAsync(string rawTitle, string rawArtist, string title, string artist, int durationSeconds, CancellationToken ct = default)
     {
         const string provider = "synclrc";
         if (string.IsNullOrWhiteSpace(rawTitle) || IsPaused(provider))
@@ -1666,7 +1708,7 @@ public class LyricsService
         string url = "https://api.synclrc.dev/lyrics?track=" + Uri.EscapeDataString(Clean(rawTitle)) +
                      "&artist=" + Uri.EscapeDataString(Clean(rawArtist)) + "&type=karaoke&format=lrc" +
                      (durationSeconds > 0 ? "&duration=" + durationSeconds.ToString(CultureInfo.InvariantCulture) : "");
-        var (ok, element) = await GetJsonAsync(provider, url);
+        var (ok, element) = await GetJsonAsync(provider, url, ct);
         if (!ok || element.ValueKind != JsonValueKind.Object)
         {
             return IsPaused(provider)
@@ -1726,6 +1768,10 @@ public class LyricsService
             NoteSuccess(provider);
             return (true, await response.Content.ReadAsStringAsync(ct));
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (OperationCanceledException)
         {
             return (false, "");
@@ -1737,7 +1783,7 @@ public class LyricsService
         }
     }
 
-    private async Task<BetterLyricsResponse> GetBetterLyricsAsync(string path)
+    private async Task<BetterLyricsResponse> GetBetterLyricsAsync(string path, CancellationToken ct = default)
     {
         const string provider = "better-lyrics";
         if (IsPaused(provider))
@@ -1747,7 +1793,7 @@ public class LyricsService
 
         try
         {
-            using var response = await _http.GetAsync(BetterLyricsApiBase + path);
+            using var response = await _http.GetAsync(BetterLyricsApiBase + path, ct);
             if (response.StatusCode == HttpStatusCode.NotFound ||
                 response.StatusCode == HttpStatusCode.Unauthorized)
             {
@@ -1768,9 +1814,13 @@ public class LyricsService
                 return new BetterLyricsResponse(false, false, "");
             }
 
-            string body = await response.Content.ReadAsStringAsync();
+            string body = await response.Content.ReadAsStringAsync(ct);
             NoteSuccess(provider);
             return new BetterLyricsResponse(true, false, body);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1876,7 +1926,7 @@ public class LyricsService
         return fraction.Length == 1 ? parsed * 100 : fraction.Length == 2 ? parsed * 10 : parsed;
     }
 
-    private async Task<(bool Ok, JsonElement Element)> GetJsonAsync(string provider, string url)
+    private async Task<(bool Ok, JsonElement Element)> GetJsonAsync(string provider, string url, CancellationToken ct = default)
     {
         // A throttled provider is skipped so the warmup does not re-open the ban window.
         if (IsPaused(provider))
@@ -1886,7 +1936,7 @@ public class LyricsService
 
         try
         {
-            using var response = await _http.GetAsync(url).WaitAsync(TimeSpan.FromSeconds(12));
+            using var response = await _http.GetAsync(url, ct).WaitAsync(TimeSpan.FromSeconds(12), ct);
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
                 NoteSuccess(provider);
@@ -1904,10 +1954,14 @@ public class LyricsService
                 return (false, default);
             }
 
-            string body = await response.Content.ReadAsStringAsync();
+            string body = await response.Content.ReadAsStringAsync(ct);
             using var document = JsonDocument.Parse(body);
             NoteSuccess(provider);
             return (true, document.RootElement.Clone());
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (HttpRequestException ex) when ((ex.StatusCode ?? 0) == HttpStatusCode.TooManyRequests ||
                                               (ex.StatusCode ?? 0) == HttpStatusCode.ServiceUnavailable)

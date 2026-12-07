@@ -49,7 +49,9 @@ class MediaApiService : Service() {
             }
             else -> {
                 stopped = false
-                startEverything()
+                if (!startEverything()) {
+                    scheduleBindRetry()
+                }
             }
         }
         // NOT_STICKY: START_STICKY would silently resurrect the server after an
@@ -64,15 +66,24 @@ class MediaApiService : Service() {
         super.onDestroy()
     }
 
-    private fun startEverything() {
-        startInForeground()
+    /** Returns true when the HTTP server is listening. */
+    private fun startEverything(): Boolean {
+        if (!startInForeground()) {
+            Log.e(TAG, "cannot enter the foreground: not starting the api")
+            stopSelf()
+            return false
+        }
 
         server?.let { existing ->
-            if (existing.isRunning) {
+            if (existing.isRunning && existing.boundPort == prefs.port) {
                 updateNotification()
-                return
+                return true
             }
+            // A running server on another port (the user saved a new one) is stopped here:
+            // its socket must be gone before the new bind, not after a guessed delay.
             existing.stop()
+            server = null
+            MiniHttpServerHolder.current = null
         }
 
         val repository = MediaRepository.get(this)
@@ -85,24 +96,26 @@ class MediaApiService : Service() {
             )
         }
 
-        val created = MiniHttpServer(prefs.port, router::dispatch)
+        val created = MiniHttpServer(prefs.port, dispatcher = router::dispatch)
         if (created.start()) {
             server = created
             MiniHttpServerHolder.current = created
             Log.i(TAG, "api started on ${created.boundPort}")
             updateNotification()
-        } else {
-            // The previous process may still hold the port for a moment after a restart, and
-            // Android does not re-deliver startForegroundService to a service that is already
-            // running. Retrying here is what keeps the phone reachable after a restart.
-            Log.e(TAG, "api failed to start: ${created.lastError}")
-            scheduleBindRetry()
+            return true
         }
+
+        // The previous process may still hold the port for a moment after a restart, and
+        // Android does not re-deliver startForegroundService to a service that is already
+        // running. The caller schedules the bounded retry chain.
+        Log.e(TAG, "api failed to start: ${created.lastError}")
+        return false
     }
 
     private fun scheduleBindRetry() {
-        // Replace any pending retry before scheduling so restarts do not stack
-        // parallel retry chains that outlive a stop.
+        // One owner of the retry chain: startEverything() must never schedule another one,
+        // otherwise every failed attempt forks a new chain and the pending runnables double
+        // each second until the main looper is saturated.
         bindRetry?.let { mainHandler.removeCallbacks(it) }
         bindRetry = null
         var attempt = 0
@@ -117,16 +130,18 @@ class MediaApiService : Service() {
                 }
                 attempt++
                 if (attempt > BIND_RETRY_LIMIT) {
-                    Log.e(TAG, "api gave up after $attempt bind attempts")
+                    Log.e(TAG, "api gave up after $attempt bind attempts: ${server?.lastError}")
+                    bindRetry = null
+                    // A foreground notification claiming the api runs while nothing listens
+                    // is worse than stopping: the user can restart it from the app.
+                    stopEverything()
+                    return
+                }
+                if (startEverything()) {
                     bindRetry = null
                     return
                 }
-                startEverything()
-                if (server?.isRunning != true && !stopped) {
-                    mainHandler.postDelayed(this, BIND_RETRY_DELAY_MS)
-                } else {
-                    bindRetry = null
-                }
+                mainHandler.postDelayed(this, BIND_RETRY_DELAY_MS)
             }
         }
         bindRetry = retry
@@ -145,9 +160,9 @@ class MediaApiService : Service() {
     }
 
     @SuppressLint("InlinedApi")
-    private fun startInForeground() {
+    private fun startInForeground(): Boolean {
         val notification = buildNotification()
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -157,8 +172,12 @@ class MediaApiService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (t: Throwable) {
+            // The system kills a startForegroundService that never calls startForeground,
+            // so carrying on and binding the server would only hide the real cause.
             Log.e(TAG, "startForeground failed", t)
+            false
         }
     }
 
@@ -193,13 +212,16 @@ class MediaApiService : Service() {
         )
 
         val endpoint = NetworkUtils.baseUrl(this, prefs.advertisedPort)
+        // The big-text format is "Bridge: %1$s:%2$d": pass the host, not the endpoint,
+        // which already contains the port.
+        val endpointHost = endpoint?.let { android.net.Uri.parse(it).host }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(endpoint ?: getString(R.string.notification_text_fallback))
             .setStyle(NotificationCompat.BigTextStyle().bigText(
-                endpoint?.let { getString(R.string.notification_big_text, it, prefs.advertisedPort) }
+                endpointHost?.let { getString(R.string.notification_big_text, it, prefs.advertisedPort) }
                     ?: getString(R.string.notification_text_fallback)
             ))
             .setContentIntent(contentIntent)

@@ -14,6 +14,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 
 /**
  * JSON API exposed by the companion app.
@@ -112,6 +113,10 @@ class ApiRouter(
 
         val accessError = repository.accessError
         val list = repository.sessions()
+        if (list.isEmpty() && accessError != null) {
+            // Never answer an access failure with "ok": true.
+            return error(HttpErrors.ACCESS_DENIED, accessError)
+        }
         val payload = JSONObject().apply {
             put("ok", true)
             put("primary", repository.primaryPackage)
@@ -120,12 +125,9 @@ class ApiRouter(
                 for (snapshot in list) put(snapshot.toJson(artworkUrlFor(snapshot)))
             })
             put("serverTimeMs", System.currentTimeMillis())
+            if (accessError != null) put("accessError", accessError)
         }
-        return HttpResponse.json(
-            if (list.isEmpty() && accessError != null) HttpErrors.ACCESS_DENIED else HttpResponse.OK,
-            payload,
-            NO_CACHE
-        )
+        return HttpResponse.json(HttpResponse.OK, payload, NO_CACHE)
     }
 
     private fun artwork(request: HttpRequest): HttpResponse {
@@ -226,10 +228,11 @@ class ApiRouter(
         )
 
     private fun constantTimeEquals(a: String, b: String): Boolean {
-        if (a.length != b.length) return false
-        var diff = 0
-        for (i in a.indices) diff = diff or (a[i].code xor b[i].code)
-        return diff == 0
+        // Hash both sides first: the raw comparison leaked the expected token's length
+        // through its early return.
+        val left = MessageDigest.getInstance("SHA-256").digest(a.toByteArray(Charsets.UTF_8))
+        val right = MessageDigest.getInstance("SHA-256").digest(b.toByteArray(Charsets.UTF_8))
+        return MessageDigest.isEqual(left, right)
     }
 
     private fun indexHtml(): String =

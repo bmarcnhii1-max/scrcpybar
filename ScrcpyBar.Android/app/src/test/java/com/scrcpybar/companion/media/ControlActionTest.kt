@@ -51,6 +51,10 @@ class MediaSnapshotTest {
         bufferedPositionMs = 90_000,
         playbackSpeed = 1f,
         playbackState = PlaybackState.STATE_PLAYING,
+        actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_STOP or
+            PlaybackState.ACTION_SEEK_TO,
         isPlaying = true,
         artworkUri = "content://media/external/audio/media/7",
         updatedAtEpochMs = 1_700_000_000_000,
@@ -104,5 +108,26 @@ class MediaSnapshotTest {
         assertTrue(snapshot.supports("playPause"))
         assertFalse(snapshot.supports("fastForward"))
         assertEquals(MediaSnapshot.SUPPORTED_ACTIONS, snapshot.capabilities())
+    }
+
+    @Test
+    fun `capabilities follow the advertised actions`() {
+        val limited = snapshot.copy(
+            actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_SEEK_TO,
+            ratingType = android.media.Rating.RATING_NONE
+        )
+        assertEquals(listOf("play", "seek"), limited.capabilities())
+        assertFalse(limited.supports("next"))
+    }
+
+    @Test
+    fun `unknown action mask keeps the full list`() {
+        assertEquals(MediaSnapshot.SUPPORTED_ACTIONS, snapshot.copy(actions = 0L).capabilities())
+    }
+
+    @Test
+    fun `non finite playback speed is serialised as zero`() {
+        val json = snapshot.copy(playbackSpeed = Float.NaN).toJson(null)
+        assertEquals(0.0, json.getDouble("playbackSpeed"), 0.0)
     }
 }

@@ -22,6 +22,7 @@ public class SmtcSyncService : IHostedService
     private CancellationTokenSource? _cts;
     private Task? _pollingTask;
     private string _lastArtPath = "";
+    private DateTime _lastLoopErrorLog = DateTime.MinValue;
 
     public SmtcSyncService(AdbService adb, ILogger<SmtcSyncService> logger)
     {
@@ -149,6 +150,7 @@ public class SmtcSyncService : IHostedService
         string lastTitle = "";
         string lastArtist = "";
         bool? lastPlaying = null;
+        bool wasConnected = false;
 
         while (!ct.IsCancellationRequested)
         {
@@ -165,6 +167,7 @@ public class SmtcSyncService : IHostedService
 
                 if (smtc != null && player != null && track.Connected)
                 {
+                    wasConnected = true;
                     if (track.Title != lastTitle || track.Artist != lastArtist || track.IsPlaying != lastPlaying || track.AlbumArtPath != _lastArtPath)
                     {
                         lastTitle = track.Title;
@@ -177,18 +180,26 @@ public class SmtcSyncService : IHostedService
                         updater.MusicProperties.Artist = string.IsNullOrWhiteSpace(track.Artist) ? track.AppName : track.Artist;
                         updater.MusicProperties.AlbumArtist = track.AppName;
                         updater.MusicProperties.AlbumTitle = track.Album;
-                        _lastArtPath = track.AlbumArtPath;
                         if (!string.IsNullOrWhiteSpace(track.AlbumArtPath) && File.Exists(track.AlbumArtPath))
                         {
                             try
                             {
                                 var artFile = await StorageFile.GetFileFromPathAsync(track.AlbumArtPath);
                                 updater.Thumbnail = RandomAccessStreamReference.CreateFromFile(artFile);
+                                // Only remember the art path once the thumbnail is actually set:
+                                // recording it upfront meant a late-appearing file was never retried.
+                                _lastArtPath = track.AlbumArtPath;
                             }
                             catch (Exception ex)
                             {
                                 _logger.LogWarning("SMTC thumbnail failed: {Msg}", ex.Message);
                             }
+                        }
+                        else
+                        {
+                            // No artwork for this track: clear the previous track's cover.
+                            updater.Thumbnail = null;
+                            _lastArtPath = "";
                         }
                         updater.Update();
                     }
@@ -216,12 +227,41 @@ public class SmtcSyncService : IHostedService
                         smtc.UpdateTimelineProperties(timeline);
                     }
                 }
+                else if (smtc != null && player != null && wasConnected)
+                {
+                    // Phone disconnected: clear the session instead of leaving a phantom
+                    // track in the Windows media flyout indefinitely.
+                    wasConnected = false;
+                    lastTitle = "";
+                    lastArtist = "";
+                    lastPlaying = null;
+                    _lastArtPath = "";
+
+                    var updater = smtc.DisplayUpdater;
+                    updater.MusicProperties.Title = "";
+                    updater.MusicProperties.Artist = "";
+                    updater.MusicProperties.AlbumArtist = "";
+                    updater.MusicProperties.AlbumTitle = "";
+                    updater.Thumbnail = null;
+                    updater.Update();
+                    smtc.PlaybackStatus = MediaPlaybackStatus.Closed;
+                    player.Pause();
+                }
             }
             catch (OperationCanceledException)
             {
                 return;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // Rate-limited (poll runs every second): a broken SMTC must be visible
+                // in the log instead of vanishing into an empty catch.
+                if (DateTime.UtcNow - _lastLoopErrorLog > TimeSpan.FromMinutes(1))
+                {
+                    _lastLoopErrorLog = DateTime.UtcNow;
+                    _logger.LogWarning("SMTC sync iteration failed: {Message}", ex.Message);
+                }
+            }
 
             try
             {
@@ -238,23 +278,8 @@ public class SmtcSyncService : IHostedService
     {
         _cts?.Cancel();
 
-        MediaPlayer? player;
-        lock (_stateGate)
-        {
-            _smtc = null;
-            player = _player;
-            _player = null;
-        }
-
-        player?.Pause();
-        try
-        {
-            player?.Dispose();
-        }
-        catch
-        {
-        }
-
+        // Let the polling loop finish before disposing the objects it snapshots:
+        // disposing first raced player.Play()/Pause() into ObjectDisposedException.
         if (_pollingTask != null)
         {
             try
@@ -265,6 +290,17 @@ public class SmtcSyncService : IHostedService
             {
             }
         }
+
+        MediaPlayer? player;
+        lock (_stateGate)
+        {
+            _smtc = null;
+            player = _player;
+            _player = null;
+        }
+
+        try { player?.Pause(); } catch { }
+        try { player?.Dispose(); } catch { }
     }
 
     /// <summary>

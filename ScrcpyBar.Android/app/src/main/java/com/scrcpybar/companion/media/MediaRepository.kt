@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadata
 import android.media.Rating
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.net.Uri
@@ -39,14 +40,20 @@ class MediaRepository private constructor(private val appContext: Context) {
 
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
+    // Binder IPC (getActiveSessions, registerCallback) must never run on the main thread:
+    // a slow system_server would ANR the whole app.
+    private val workExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "scrcpybar-media-work").apply { isDaemon = true }
+    }
     private val refreshing = AtomicBoolean(false)
     private val observers = CopyOnWriteArrayList<Observer>()
 
     private var manager: MediaSessionManager? = null
     private var sessionsListener: MediaSessionManager.OnActiveSessionsChangedListener? = null
 
-    private val controllers = LinkedHashMap<String, MediaController>()
-    private val callbacks = HashMap<String, MediaController.Callback>()
+    // Keyed by session token, not package: one app can publish several players.
+    private val controllers = LinkedHashMap<MediaSession.Token, MediaController>()
+    private val callbacks = HashMap<MediaSession.Token, MediaController.Callback>()
     private val notificationHints = HashMap<String, NotificationHint>()
 
     private var preferredPackage: String? = null
@@ -69,8 +76,10 @@ class MediaRepository private constructor(private val appContext: Context) {
     // ---------------------------------------------------------------- lifecycle
 
     fun onListenerConnected() {
-        attachSessionsListener()
-        refresh(force = true)
+        workExecutor.execute {
+            attachSessionsListener()
+            refresh(force = true)
+        }
     }
 
     fun onListenerDisconnected() {
@@ -78,6 +87,8 @@ class MediaRepository private constructor(private val appContext: Context) {
             detachSessionsListenerLocked()
             clearControllersLocked()
             preferredPackage = null
+            lastAccessError = null
+            notificationHints.clear()
         }
         notifyObservers()
     }
@@ -87,7 +98,11 @@ class MediaRepository private constructor(private val appContext: Context) {
      * session without title/artist metadata.
      */
     fun updateNotificationHints(hints: Map<String, NotificationHint>) {
-        synchronized(lock) { notificationHints.clear(); notificationHints.putAll(hints) }
+        synchronized(lock) {
+            if (notificationHints == hints) return
+            notificationHints.clear()
+            notificationHints.putAll(hints)
+        }
         notifyObservers()
     }
 
@@ -145,8 +160,11 @@ class MediaRepository private constructor(private val appContext: Context) {
                 "no active media session is available for control"
             )
 
+        // `normalized` is lowercased ("playpause"), while SUPPORTED_ACTIONS keeps
+        // canonical camelCase ("playPause"): compare case-insensitively, otherwise
+        // play/pause from the bridge is rejected as "unknown action".
         val normalized = action.normalized
-        if (normalized !in MediaSnapshot.SUPPORTED_ACTIONS) {
+        if (MediaSnapshot.SUPPORTED_ACTIONS.none { it.lowercase() == normalized }) {
             return ControlResult.Failure(
                 HttpErrors.BAD_REQUEST,
                 "unknown action '${action.raw}'",
@@ -161,7 +179,7 @@ class MediaRepository private constructor(private val appContext: Context) {
             when (normalized) {
                 "play" -> controls.play()
                 "pause" -> controls.pause()
-                "playPause" -> if (isCurrentlyPlaying(controller)) controls.pause() else controls.play()
+                "playpause" -> if (isCurrentlyPlaying(controller)) controls.pause() else controls.play()
                 "next" -> controls.skipToNext()
                 "previous" -> controls.skipToPrevious()
                 "stop" -> controls.stop()
@@ -269,9 +287,9 @@ class MediaRepository private constructor(private val appContext: Context) {
         val duration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0L) ?: 0L
 
         val playbackState = state?.state ?: PlaybackState.STATE_NONE
-        val position = state?.let(::positionOf) ?: 0L
+        val position = state?.let { positionOf(it, duration) } ?: 0L
         val buffered = state?.bufferedPosition?.coerceAtLeast(0L) ?: 0L
-        val speed = state?.playbackSpeed ?: 0f
+        val speed = state?.playbackSpeed?.takeIf { it.isFinite() } ?: 0f
 
         val ratingType = controller.ratingType
         val rating = metadata?.getRating(MediaMetadata.METADATA_KEY_RATING)
@@ -296,6 +314,7 @@ class MediaRepository private constructor(private val appContext: Context) {
             bufferedPositionMs = buffered,
             playbackSpeed = speed,
             playbackState = playbackState,
+            actions = state?.actions ?: 0L,
             isPlaying = playbackState == PlaybackState.STATE_PLAYING,
             artworkUri = artworkUriOf(metadata),
             updatedAtEpochMs = System.currentTimeMillis(),
@@ -307,9 +326,13 @@ class MediaRepository private constructor(private val appContext: Context) {
     /**
      * [android.media.session.PlaybackState] has no `getCurrentPosition()`, so the anchor position
      * is extrapolated with `getLastPositionUpdateTime()`, which only exists from API 26.
+     *
+     * Some players (notably YouTube Music) publish the anchor once and never refresh
+     * `lastPositionUpdateTime`: blind extrapolation then runs minutes into the future.
+     * An anchor older than [MAX_EXTRAPOLATION_MS] is treated as stale and used as-is.
      */
     @SuppressLint("ObsoleteSdkInt")
-    private fun positionOf(state: PlaybackState): Long {
+    private fun positionOf(state: PlaybackState, durationMs: Long): Long {
         val base = state.position
         if (base < 0L) return 0L
 
@@ -323,11 +346,12 @@ class MediaRepository private constructor(private val appContext: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return base
 
         val elapsed = SystemClock.elapsedRealtime() - state.lastPositionUpdateTime
-        if (elapsed < 0L) return base
-        val speed = state.playbackSpeed.coerceAtLeast(0f).coerceAtMost(8f)
+        if (elapsed < 0L || elapsed > MAX_EXTRAPOLATION_MS) return base
+        val speed = state.playbackSpeed.takeIf { it.isFinite() }?.coerceIn(0f, 8f) ?: 0f
         // Position advances at the playback rate: at 2x speed one wall-clock second moves
         // the playhead two seconds.
-        return (base + elapsed * speed).toLong().coerceAtLeast(0L)
+        val extrapolated = (base + elapsed * speed).toLong().coerceAtLeast(0L)
+        return if (durationMs > 0) extrapolated.coerceAtMost(durationMs) else extrapolated
     }
 
     /**
@@ -426,7 +450,9 @@ class MediaRepository private constructor(private val appContext: Context) {
         if (alreadyAttached) return
 
         val component = listenerComponent()
-        val listener = MediaSessionManager.OnActiveSessionsChangedListener { refresh(force = true) }
+        val listener = MediaSessionManager.OnActiveSessionsChangedListener {
+            workExecutor.execute { refresh(force = true) }
+        }
         try {
             mediaSessionManager.addOnActiveSessionsChangedListener(listener, component, mainHandler)
             synchronized(lock) { sessionsListener = listener }
@@ -488,38 +514,34 @@ class MediaRepository private constructor(private val appContext: Context) {
      * the returned controllers are reused directly instead of opening a second session connection.
      */
     private fun applySessions(activeControllers: List<MediaController>) {
-        val liveTokens = HashSet<Any>()
-        for (controller in activeControllers) liveTokens += controller.sessionToken
+        val liveTokens = activeControllers.mapTo(HashSet()) { it.sessionToken }
 
         synchronized(lock) {
-            val removals = controllers
-                .filterValues { it.sessionToken !in liveTokens }
-                .keys
-                .toList()
+            val removals = controllers.keys.filter { it !in liveTokens }
 
             val additions = activeControllers.filter { controller ->
                 val packageName = controller.packageName
                 packageName != null &&
                     packageName != appContext.packageName &&
-                    controllers[packageName]?.sessionToken != controller.sessionToken
+                    !controllers.containsKey(controller.sessionToken)
             }
 
-            for (packageName in removals) {
-                callbacks.remove(packageName)?.let { callback ->
-                    controllers[packageName]?.let { controller ->
+            for (token in removals) {
+                callbacks.remove(token)?.let { callback ->
+                    controllers[token]?.let { controller ->
                         runCatching { controller.unregisterCallback(callback) }
                     }
                 }
-                controllers.remove(packageName)
+                controllers.remove(token)
                 artworkCache.evictAll()
             }
 
             for (controller in additions) {
-                val packageName = controller.packageName ?: continue
-                callbacks.remove(packageName)?.let { callback ->
-                    controllers[packageName]?.let { runCatching { it.unregisterCallback(callback) } }
+                val token = controller.sessionToken
+                callbacks.remove(token)?.let { callback ->
+                    runCatching { controller.unregisterCallback(callback) }
                 }
-                controllers[packageName] = controller
+                controllers[token] = controller
                 val callback = object : MediaController.Callback() {
                     override fun onMetadataChanged(metadata: MediaMetadata?) {
                         notifyObservers()
@@ -530,23 +552,28 @@ class MediaRepository private constructor(private val appContext: Context) {
                     }
 
                     override fun onSessionDestroyed() {
-                        mainHandler.post { refresh(force = true) }
+                        workExecutor.execute { refresh(force = true) }
                     }
                 }
                 runCatching { controller.registerCallback(callback, mainHandler) }
-                callbacks[packageName] = callback
+                callbacks[token] = callback
             }
 
-            preferredPackage = choosePreferredLocked(controllers.keys.toList())
+            preferredPackage = choosePreferredLocked(
+                controllers.values.mapNotNull { it.packageName }.distinct()
+            )
         }
     }
 
     private fun choosePreferredLocked(activePackages: List<String>): String? {
-        if (preferredPackage != null && preferredPackage in controllers) return preferredPackage
+        // Stick to the current pick only while it is actually playing: a paused session
+        // stays alive and used to shadow a player that just started.
+        val current = preferredPackage
+        if (current != null && controllerForPackageLocked(current)?.let { isCurrentlyPlaying(it) } == true) return current
         if (activePackages.isEmpty()) return null
 
         val playing = activePackages.filter { packageName ->
-            val state = controllers[packageName]?.playbackState?.state
+            val state = controllerForPackageLocked(packageName)?.playbackState?.state
             state == PlaybackState.STATE_PLAYING ||
                 state == PlaybackState.STATE_FAST_FORWARDING ||
                 state == PlaybackState.STATE_REWINDING
@@ -554,7 +581,7 @@ class MediaRepository private constructor(private val appContext: Context) {
         if (playing.size == 1) return playing.first()
 
         val withTrack = activePackages.filter { packageName ->
-            val metadata = controllers[packageName]?.metadata
+            val metadata = controllerForPackageLocked(packageName)?.metadata
             metadata != null && metadata.getString(MediaMetadata.METADATA_KEY_TITLE) != null
         }
 
@@ -568,15 +595,18 @@ class MediaRepository private constructor(private val appContext: Context) {
 
     private fun selectControllerLocked(packageName: String?): MediaController? {
         if (controllers.isEmpty()) return null
-        if (packageName != null) return controllers[packageName]
-        val preferred = preferredPackage?.let { controllers[it] }
+        if (packageName != null) return controllerForPackageLocked(packageName)
+        val preferred = preferredPackage?.let { controllerForPackageLocked(it) }
         if (preferred != null) return preferred
         return controllers.values.firstOrNull { isCurrentlyPlaying(it) } ?: controllers.values.first()
     }
 
+    private fun controllerForPackageLocked(packageName: String): MediaController? =
+        controllers.values.firstOrNull { it.packageName == packageName }
+
     private fun clearControllersLocked() {
-        for ((packageName, callback) in callbacks) {
-            controllers[packageName]?.let { controller ->
+        for ((token, callback) in callbacks) {
+            controllers[token]?.let { controller ->
                 runCatching { controller.unregisterCallback(callback) }
             }
         }
@@ -599,6 +629,9 @@ class MediaRepository private constructor(private val appContext: Context) {
     @SuppressLint("InlinedApi")
     companion object {
         private const val MIN_REFRESH_INTERVAL_MS = 500L
+
+        /** Anchors older than this are frozen instead of extrapolated into the future. */
+        private const val MAX_EXTRAPOLATION_MS = 10_000L
 
         private val ARTWORK_URI_KEYS = listOf(
             MediaMetadata.METADATA_KEY_MEDIA_URI,

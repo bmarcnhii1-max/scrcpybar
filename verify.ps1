@@ -78,7 +78,7 @@ else {
     Check "companion reachable" $true "$Companion"
     Check "companion ok" ($health.ok -eq $true) "app=$($health.app) v$($health.version) api=$($health.apiVersion)"
     Check "notification listener" ($health.notificationListenerConnected -eq $true) "connected=$($health.notificationListenerConnected)"
-    Check "auth disabled by default" ($health.authRequired -eq $false) "authRequired=$($health.authRequired)"
+    Check "auth enabled by default" ($health.authRequired -eq $true) "authRequired=$($health.authRequired)"
     Check "loopback bind" ($health.port -eq 38080) "phone port=$($health.port) (forwarded as 39282)"
 }
 
@@ -199,12 +199,12 @@ elseif ($track) {
     Post "$Bridge/api/next"
     Settle 4000
     $t1 = Get-Json "$Bridge/api/track"
-    Check "next changed track" ($null -ne $t1) "'$($t0.title)' -> '$($t1.title)'"
+    Check "next changed track" ($t1.title -ne $t0.title) "'$($t0.title)' -> '$($t1.title)'"
 
     Post "$Bridge/api/prev"
     Settle 4000
     $t2 = Get-Json "$Bridge/api/track"
-    Check "prev changed track" ($null -ne $t2) "'$($t1.title)' -> '$($t2.title)'"
+    Check "prev changed track" ($t2.title -eq $t0.title) "'$($t1.title)' -> '$($t2.title)'"
 
     # Seek accuracy is only measurable on a paused track: while it plays, position keeps advancing
     # during the settle window and every reading overshoots the requested point.
@@ -233,6 +233,10 @@ elseif ($track) {
 
 Write-Host ""
 Write-Host "=== 7. Windows Media Controls (SMTC) ===" -ForegroundColor Cyan
+
+if ($PSVersionTable.PSEdition -ne 'Desktop') {
+    throw "SMTC checks need Windows PowerShell 5.1 (powershell.exe) - System.Runtime.WindowsRuntime does not exist in PowerShell 7"
+}
 
 [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media,ContentType=WindowsRuntime] | Out-Null
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
