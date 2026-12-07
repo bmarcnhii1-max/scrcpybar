@@ -23,6 +23,8 @@ struct AppState {
     client: reqwest::Client,
     lyrics: scrcpybar_lyrics::LyricsService,
     discord: Arc<scrcpybar_discord::DiscordService>,
+    #[allow(dead_code)]
+    smtc: Arc<scrcpybar_smtc::SmtcHandle>,
 }
 
 #[derive(serde::Deserialize)]
@@ -229,6 +231,91 @@ async fn warmup_loop(state: Arc<AppState>) {
     }
 }
 
+const SILENCE_BYTES: &[u8] = include_bytes!("../../../ScrcpyBar.Bridge/silence.wav");
+
+fn ensure_silence(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let target = data_dir.join("silence.wav");
+    if !target.exists() {
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&target, SILENCE_BYTES);
+    }
+    target
+}
+
+async fn fetch_smtc_track(state: &AppState) -> scrcpybar_smtc::SmtcTrack {
+    let url = format!("{}/api/track", state.upstream.trim_end_matches('/'));
+    let value: Option<serde_json::Value> = async {
+        let resp = state.client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+    .await;
+    match value {
+        Some(v) => {
+            let art = v.get("albumArtPath").and_then(|x| x.as_str()).unwrap_or("");
+            scrcpybar_smtc::SmtcTrack {
+                connected: v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false),
+                title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                artist: v.get("artist").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                album: v.get("album").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                album_artist: v.get("appName").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                thumbnail_path: if art.is_empty() { None } else { Some(std::path::PathBuf::from(art)) },
+                is_playing: v.get("isPlaying").and_then(|x| x.as_bool()).unwrap_or(false),
+                duration_ms: v.get("durationMs").and_then(|x| x.as_i64()).unwrap_or(0),
+                position_ms: v.get("positionMs").and_then(|x| x.as_i64()).unwrap_or(0),
+            }
+        }
+        None => scrcpybar_smtc::SmtcTrack::default(),
+    }
+}
+
+async fn smtc_sync_loop(state: Arc<AppState>, handle: Arc<scrcpybar_smtc::SmtcHandle>, last_duration: Arc<std::sync::Mutex<i64>>) {
+    loop {
+        let track = fetch_smtc_track(&state).await;
+        *last_duration.lock().unwrap() = track.duration_ms;
+        handle.update(track);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+async fn smtc_event_loop(
+    state: Arc<AppState>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<scrcpybar_smtc::SmtcEvent>,
+    last_duration: Arc<std::sync::Mutex<i64>>,
+) {
+    while let Some(ev) = rx.recv().await {
+        let base = state.upstream.trim_end_matches('/').to_string();
+        let post = |path: String| {
+            let client = state.client.clone();
+            async move {
+                let _ = client.post(path).send().await;
+            }
+        };
+        match ev {
+            scrcpybar_smtc::SmtcEvent::Button(0) | scrcpybar_smtc::SmtcEvent::Button(1) => {
+                post(format!("{base}/api/play-pause")).await;
+            }
+            scrcpybar_smtc::SmtcEvent::Button(3) => {
+                post(format!("{base}/api/next")).await;
+            }
+            scrcpybar_smtc::SmtcEvent::Button(4) => {
+                post(format!("{base}/api/prev")).await;
+            }
+            scrcpybar_smtc::SmtcEvent::Seek(pos_ms) => {
+                let dur = *last_duration.lock().unwrap();
+                if dur > 0 {
+                    post(format!("{base}/api/seek-position?positionMs={pos_ms}&durationMs={dur}")).await;
+                }
+            }
+            scrcpybar_smtc::SmtcEvent::Button(_) => {}
+        }
+    }
+}
+
 fn is_hop_by_hop(name: &HeaderName) -> bool {
     matches!(
         name.as_str().to_ascii_lowercase().as_str(),
@@ -378,9 +465,26 @@ async fn main() {
     let discord = Arc::new(scrcpybar_discord::DiscordService::new(
         scrcpybar_discord::resolve_client_id(cfg_id.as_deref(), &data_dir),
         scrcpybar_discord::resolve_enabled(cfg_enabled, &data_dir),
-        data_dir,
+        data_dir.clone(),
     ));
-    let state = Arc::new(AppState { upstream: upstream.clone(), client, lyrics, discord });
+    let silence_path = ensure_silence(&data_dir);
+    let smtc_handle = scrcpybar_smtc::SmtcHandle::start(silence_path);
+    let smtc_events_std = smtc_handle.take_event_receiver();
+    let smtc_handle = Arc::new(smtc_handle);
+    let state = Arc::new(AppState { upstream: upstream.clone(), client, lyrics, discord, smtc: smtc_handle.clone() });
+    let last_duration = Arc::new(std::sync::Mutex::new(0i64));
+    tokio::spawn(smtc_sync_loop(state.clone(), smtc_handle, last_duration.clone()));
+    if let Some(std_rx) = smtc_events_std {
+        let (tokio_tx, tokio_rx) = tokio::sync::mpsc::unbounded_channel::<scrcpybar_smtc::SmtcEvent>();
+        std::thread::spawn(move || {
+            while let Ok(ev) = std_rx.recv() {
+                if tokio_tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(smtc_event_loop(state.clone(), tokio_rx, last_duration));
+    }
     tokio::spawn(warmup_loop(state.clone()));
     let (track_tx, track_rx) = tokio::sync::watch::channel(None);
     tokio::spawn(presence_pump(state.clone(), track_tx));

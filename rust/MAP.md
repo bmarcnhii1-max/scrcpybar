@@ -16,7 +16,7 @@ Front-door port during transition: 39283 (proxies to C# on 39281). Lift binds 39
 | 3 | parsers crate (fixture parity) | done 2026-12-07 (7/7 parity tests) |
 | 4 | lyrics unit + route | done 2026-12-07 (8/8 tests + golden parity smoke) |
 | 5 | discord unit | done 2026-12-07 (7/7 tests + live connected:true) |
-| 6 | smtc unit | open |
+| 6 | smtc unit | done 2026-12-07 (2/2 tests + live session visible) |
 | 7 | adb unit (phone ownership cutover) | open |
 | 8 | tray + setup + payload embedding | open |
 | 9 | lift + verification + soak gate | open (soak removal post-signoff) |

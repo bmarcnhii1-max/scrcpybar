@@ -12,3 +12,4 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio-util = "0.7"
 scrcpybar-lyrics = { path = "../lyrics" }
 scrcpybar-discord = { path = "../discord" }
+scrcpybar-smtc = { path = "../smtc" }
