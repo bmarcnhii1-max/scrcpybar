@@ -14,4 +14,7 @@ pub use lyrics::{
     query_marker_penalty, LyricLine, LyricWord,
 };
 pub use presence::{format_min_sec, presence_key, PresenceTrack};
-pub use session::{parse_album_art_bounds, parse_duration_from_seekbar, parse_media_session, TrackFacts};
+pub use session::{
+    friendly_app_name, parse_album_art_bounds, parse_duration_from_seekbar, parse_media_session,
+    TrackFacts,
+};

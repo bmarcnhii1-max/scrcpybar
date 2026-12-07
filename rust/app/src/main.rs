@@ -15,9 +15,9 @@ mod tray;
 
 use std::sync::Arc;
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     extract::{Query, Request, State},
-    http::{header::HeaderName, HeaderMap, StatusCode},
+    http::StatusCode,
     middleware::{from_fn_with_state, Next},
     response::Response,
     routing::get,

@@ -318,7 +318,11 @@ impl AdbService {
             artist: js("artist"),
             album: js("album"),
             is_playing: session.get("isPlaying").and_then(|v| v.as_bool()).unwrap_or(false),
-            app_name: if app_name_raw.is_empty() { package_name.clone() } else { app_name_raw },
+            app_name: if app_name_raw.is_empty() || app_name_raw == package_name {
+                scrcpybar_parsers::friendly_app_name(Some(&package_name))
+            } else {
+                app_name_raw
+            },
             package_name,
             volume_current: 0,
             volume_max: 15,
