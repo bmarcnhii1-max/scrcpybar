@@ -119,6 +119,7 @@ fn vectors_parity() {
         artist: artist.to_string(),
         album: album.to_string(),
         is_playing: playing,
+        app_name: String::new(),
         duration_ms: dur,
         position_ms: pos,
     };
