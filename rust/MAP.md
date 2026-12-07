@@ -18,7 +18,7 @@ Front-door port during transition: 39283 (proxies to C# on 39281). Lift binds 39
 | 5 | discord unit | done 2026-12-07 (7/7 tests + live connected:true) |
 | 6 | smtc unit | done 2026-12-07 (2/2 tests + live session visible) |
 | 7 | adb unit (phone ownership cutover) | done 2026-12-07 (4/4 tests + live gate; discord recheck env-blocked) |
-| 8 | tray + setup + payload embedding | open |
+| 8 | tray + setup + payload embedding | done 2026-12-07 (release pipeline exe 12.4MB, setup-status OK) |
 | 9 | lift + verification + soak gate | open (soak removal post-signoff) |
 
 ## Open questions

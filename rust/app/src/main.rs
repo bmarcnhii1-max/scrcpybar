@@ -7,6 +7,12 @@
 // disappears. The browser guard layer mirrors Program.cs: Host allowlist,
 // Origin/Sec-Fetch-Site rejection for /api/*.
 
+#![windows_subsystem = "windows"]
+
+mod payloads;
+mod setup;
+mod tray;
+
 use std::sync::Arc;
 use axum::{
     body::{Body, Bytes},
@@ -356,7 +362,7 @@ async fn warmup_loop(state: Arc<AppState>) {
     }
 }
 
-const SILENCE_BYTES: &[u8] = include_bytes!("../../../ScrcpyBar.Bridge/silence.wav");
+
 
 fn ensure_silence(data_dir: &std::path::Path) -> std::path::PathBuf {
     let target = data_dir.join("silence.wav");
@@ -364,7 +370,7 @@ fn ensure_silence(data_dir: &std::path::Path) -> std::path::PathBuf {
         if let Some(parent) = target.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&target, SILENCE_BYTES);
+        let _ = std::fs::write(&target, payloads::silence_wav());
     }
     target
 }
@@ -559,20 +565,142 @@ fn is_hop_by_bop(name: &HeaderName) -> bool {
     is_hop_by_hop(name)
 }
 
-fn main() {
+fn build_runtime() -> tokio::runtime::Runtime {
     // Debug async state machines for the adb/lyrics call chains are stack-hungry;
-    // default 2 MiB worker stacks overflow. Release fronts shrink this a lot,
+    // default 2 MiB worker stacks overflow. Release builds shrink this a lot,
     // but keep headroom in dev too.
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(16 * 1024 * 1024)
         .build()
-        .expect("tokio runtime");
-    rt.block_on(async_main());
+        .expect("tokio runtime")
 }
 
-async fn async_main() {
+fn current_data_dir() -> std::path::PathBuf {
+    if let Ok(v) = std::env::var("SCRCPYBAR_DATA_DIR") {
+        if !v.trim().is_empty() {
+            return std::path::PathBuf::from(v);
+        }
+    }
+    std::env::var("LOCALAPPDATA")
+        .map(|a| std::path::PathBuf::from(a).join("ScrcpyBar"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("ScrcpyBar"))
+}
+
+fn current_exe_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default()
+}
+
+fn acquire_single_instance(console_mode: bool) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+    unsafe {
+        let name_w: Vec<u16> = "ScrcpyBar.Bridge.SingleInstance".encode_utf16().chain(std::iter::once(0)).collect();
+        if OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, windows::core::PCWSTR(name_w.as_ptr())).is_ok() {
+            if console_mode {
+                println!("ScrcpyBar Bridge already running — check the tray icon.");
+            } else {
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION};
+                let _ = MessageBoxW(
+                    None,
+                    windows::core::w!("ScrcpyBar Bridge уже запущен — значок в трее рядом с часами."),
+                    windows::core::w!("ScrcpyBar"),
+                    MB_ICONINFORMATION,
+                );
+            }
+            return None;
+        }
+        CreateMutexW(None, true, windows::core::PCWSTR(name_w.as_ptr())).ok()
+    }
+}
+
+fn ensure_console() {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        AllocConsole, AttachConsole, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        if AttachConsole(u32::MAX).is_err() {
+            let _ = AllocConsole();
+        }
+        // GENERIC_WRITE as raw access mask (0x40000000), the signature takes u32.
+        if let Ok(out) = CreateFileW(windows::core::w!("CONOUT$"), 0x4000_0000, FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None) {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
+        }
+        if let Ok(err) = CreateFileW(windows::core::w!("CONERR$"), 0x4000_0000, FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None) {
+            let _ = SetStdHandle(STD_ERROR_HANDLE, err);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let console_mode = has("--console");
+    let setup_mode = if has("--setup-status") {
+        Some(crate::setup::SetupMode::StatusOnly)
+    } else if has("--setup-widget") {
+        Some(crate::setup::SetupMode::WidgetOnly)
+    } else if has("--setup-companion") {
+        Some(crate::setup::SetupMode::CompanionOnly)
+    } else if has("--setup") {
+        Some(crate::setup::SetupMode::Interactive)
+    } else {
+        None
+    };
+
+    if let Some(mode) = setup_mode {
+        ensure_console();
+        let data_dir = current_data_dir();
+        let adb = Arc::new(scrcpybar_adb::AdbService::new(data_dir.clone(), current_exe_dir()));
+        let code = build_runtime().block_on(crate::setup::run_setup(mode, data_dir, adb));
+        std::process::exit(code);
+    }
+
+    let _instance = acquire_single_instance(console_mode);
+    if _instance.is_none() {
+        return;
+    }
+
+    if console_mode {
+        ensure_console();
+        let rt = build_runtime();
+        rt.block_on(async_main(
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        ));
+        return;
+    }
+
+    let rt = build_runtime();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (discord_tx, discord_rx) = std::sync::mpsc::channel();
+    let handle = rt.handle().clone();
+    let cancel_spawn = cancel.clone();
+    handle.spawn(async move {
+        async_main(cancel_spawn, Some(discord_tx)).await;
+    });
+    let discord = discord_rx.recv().unwrap_or_else(|_| {
+        Arc::new(scrcpybar_discord::DiscordService::new(
+            String::new(),
+            false,
+            current_data_dir(),
+        ))
+    });
+    tray::run_tray(Arc::new(tray::TrayShared { discord, cancel }));
+    std::process::exit(0);
+}
+
+async fn async_main(
+    cancel: tokio_util::sync::CancellationToken,
+    discord_out: Option<std::sync::mpsc::Sender<Arc<scrcpybar_discord::DiscordService>>>,
+) {
     let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -588,14 +716,8 @@ async fn async_main() {
         .build()
         .expect("http client");
 
-    let data_dir = std::env::var("SCRCPYBAR_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var("LOCALAPPDATA")
-                .map(|a| std::path::PathBuf::from(a).join("ScrcpyBar"))
-                .unwrap_or_else(|_| std::env::temp_dir().join("ScrcpyBar"))
-        });
-    let lyrics = scrcpybar_lyrics::LyricsService::new(data_dir.clone(), Vec::new());
+    let data_dir = current_data_dir();
+    let lyrics = scrcpybar_lyrics::LyricsService::new(data_dir.clone(), payloads::bundled_lyrics());
     let (cfg_id, cfg_enabled) = read_appsettings();
     let discord = Arc::new(scrcpybar_discord::DiscordService::new(
         scrcpybar_discord::resolve_client_id(cfg_id.as_deref(), &data_dir),
@@ -606,11 +728,7 @@ async fn async_main() {
     let smtc_handle = scrcpybar_smtc::SmtcHandle::start(silence_path);
     let smtc_events_std = smtc_handle.take_event_receiver();
     let smtc_handle = Arc::new(smtc_handle);
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_default();
-    let adb = Arc::new(scrcpybar_adb::AdbService::new(data_dir.clone(), exe_dir));
+    let adb = Arc::new(scrcpybar_adb::AdbService::new(data_dir.clone(), current_exe_dir()));
     let upstream_self = upstream == format!("http://127.0.0.1:{port}");
     let state = Arc::new(AppState {
         upstream: upstream.clone(),
@@ -637,12 +755,14 @@ async fn async_main() {
     tokio::spawn(warmup_loop(state.clone()));
     let (track_tx, track_rx) = tokio::sync::watch::channel(None);
     tokio::spawn(presence_pump(state.clone(), track_tx));
+    if let Some(tx) = &discord_out {
+        let _ = tx.send(state.discord.clone());
+    }
     if state.discord.configured() {
         let discord = state.discord.clone();
+        let cancel2 = cancel.clone();
         tokio::spawn(async move {
-            discord
-                .run(track_rx, tokio_util::sync::CancellationToken::new())
-                .await;
+            discord.run(track_rx, cancel2).await;
         });
     }
 
