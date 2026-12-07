@@ -35,12 +35,14 @@ fn base64_encode(data: &[u8]) -> String {
 
 pub fn widget_installed() -> bool {
     // C#: on any doubt assume installed (don't nag with the setup window).
+    use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-Command",
             "if (Get-AppxPackage -Name ScrcpyBar.Widget -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }",
         ])
+        .creation_flags(0x0800_0000)
         .output();
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout).contains("yes"),
