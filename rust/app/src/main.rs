@@ -25,6 +25,149 @@ struct AppState {
     discord: Arc<scrcpybar_discord::DiscordService>,
     #[allow(dead_code)]
     smtc: Arc<scrcpybar_smtc::SmtcHandle>,
+    adb: Arc<scrcpybar_adb::AdbService>,
+    upstream_self: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct SeekQuery {
+    seconds: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct SeekPositionQuery {
+    #[serde(rename = "positionMs")]
+    position_ms: i64,
+    #[serde(rename = "durationMs")]
+    duration_ms: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct VolumeQuery {
+    level: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct LikeQuery {
+    value: Option<bool>,
+}
+
+async fn track_handler(State(state): State<Arc<AppState>>) -> Response {
+    axum::Json(state.adb.get_now_playing(false).await).into_response()
+}
+
+async fn delay_ms(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+async fn track_refreshed(state: &AppState) -> Response {
+    axum::Json(state.adb.get_now_playing(true).await).into_response()
+}
+
+async fn play_pause_handler(State(state): State<Arc<AppState>>) -> Response {
+    state.adb.play_pause().await;
+    delay_ms(350).await;
+    track_refreshed(&state).await
+}
+
+async fn next_handler(State(state): State<Arc<AppState>>) -> Response {
+    state.adb.next_track().await;
+    delay_ms(250).await;
+    track_refreshed(&state).await
+}
+
+async fn prev_handler(State(state): State<Arc<AppState>>) -> Response {
+    state.adb.previous_track().await;
+    delay_ms(250).await;
+    track_refreshed(&state).await
+}
+
+async fn like_handler(State(state): State<Arc<AppState>>, Query(q): Query<LikeQuery>) -> Response {
+    let want = match q.value {
+        Some(v) => v,
+        None => !state.adb.get_now_playing(false).await.is_liked.unwrap_or(false),
+    };
+    let applied = state.adb.like(want).await;
+    delay_ms(350).await;
+    let track = state.adb.get_now_playing(true).await;
+    axum::Json(serde_json::json!({"ok": applied, "track": track})).into_response()
+}
+
+async fn seek_handler(State(state): State<Arc<AppState>>, Query(q): Query<SeekQuery>) -> Response {
+    let delta = q.seconds.unwrap_or(5).clamp(-300, 300);
+    state.adb.seek_relative(delta).await;
+    delay_ms(250).await;
+    track_refreshed(&state).await
+}
+
+async fn rewind_handler(State(state): State<Arc<AppState>>) -> Response {
+    state.adb.seek_relative(-5).await;
+    delay_ms(250).await;
+    track_refreshed(&state).await
+}
+
+async fn fast_forward_handler(State(state): State<Arc<AppState>>) -> Response {
+    state.adb.seek_relative(5).await;
+    delay_ms(250).await;
+    track_refreshed(&state).await
+}
+
+async fn seek_position_handler(State(state): State<Arc<AppState>>, Query(q): Query<SeekPositionQuery>) -> Response {
+    if q.position_ms < 0 || q.duration_ms < 0 {
+        return json_error(StatusCode::BAD_REQUEST, "positionMs/durationMs must be >= 0");
+    }
+    let mut position_ms = q.position_ms;
+    if q.duration_ms > 0 {
+        position_ms = position_ms.clamp(0, q.duration_ms);
+    }
+    let applied = state.adb.seek_to_position(position_ms, q.duration_ms).await;
+    delay_ms(250).await;
+    let track = state.adb.get_now_playing(true).await;
+    axum::Json(serde_json::json!({"ok": applied, "track": track})).into_response()
+}
+
+async fn vol_up_handler(State(state): State<Arc<AppState>>) -> Response {
+    state.adb.volume_up().await;
+    delay_ms(100).await;
+    track_refreshed(&state).await
+}
+
+async fn vol_down_handler(State(state): State<Arc<AppState>>) -> Response {
+    state.adb.volume_down().await;
+    delay_ms(100).await;
+    track_refreshed(&state).await
+}
+
+async fn volume_handler(State(state): State<Arc<AppState>>, Query(q): Query<VolumeQuery>) -> Response {
+    if let Some(level) = q.level {
+        if !(0..=15).contains(&level) {
+            return json_error(StatusCode::BAD_REQUEST, "level must be 0..15");
+        }
+        state.adb.set_volume(level).await;
+        delay_ms(100).await;
+    }
+    track_refreshed(&state).await
+}
+
+async fn cover_handler(State(state): State<Arc<AppState>>) -> Response {
+    let track = state.adb.get_now_playing(false).await;
+    if !track.has_track || track.album_art_path.trim().is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match tokio::fs::read(&track.album_art_path).await {
+        Ok(bytes) => {
+            let ct = if track.album_art_path.to_lowercase().ends_with(".png") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            Response::builder()
+                .header("content-type", ct)
+                .body(Body::from(bytes))
+                .expect("valid response")
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -61,28 +204,17 @@ async fn presence_pump(state: Arc<AppState>, tx: tokio::sync::watch::Sender<Opti
 
 async fn fetch_presence_track(state: &AppState) -> scrcpybar_discord::PresenceTrack {
     use scrcpybar_discord::PresenceTrack;
-    let url = format!("{}/api/track", state.upstream.trim_end_matches('/'));
-    let value: Option<serde_json::Value> = async {
-        let resp = state.client.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        resp.json().await.ok()
-    }
-    .await;
-    match value {
-        Some(v) => PresenceTrack {
-            connected: v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false),
-            has_track: v.get("hasTrack").and_then(|x| x.as_bool()).unwrap_or(false),
-            title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            artist: v.get("artist").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            album: v.get("album").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            is_playing: v.get("isPlaying").and_then(|x| x.as_bool()).unwrap_or(false),
-            app_name: v.get("appName").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            duration_ms: v.get("durationMs").and_then(|x| x.as_i64()).unwrap_or(0),
-            position_ms: v.get("positionMs").and_then(|x| x.as_i64()).unwrap_or(0),
-        },
-        None => PresenceTrack::default(),
+    let t = state.adb.get_now_playing(false).await;
+    PresenceTrack {
+        connected: t.connected,
+        has_track: t.has_track,
+        title: t.title,
+        artist: t.artist,
+        album: t.album,
+        is_playing: t.is_playing,
+        app_name: t.app_name,
+        duration_ms: t.duration_ms,
+        position_ms: t.position_ms,
     }
 }
 
@@ -180,19 +312,12 @@ fn lyrics_no_track() -> Response {
 }
 
 async fn fetch_upstream_track(state: &AppState) -> Option<(String, String, i64)> {
-    let url = format!("{}/api/track", state.upstream.trim_end_matches('/'));
-    let resp = state.client.get(&url).send().await.ok()?;
-    let value: serde_json::Value = resp.json().await.ok()?;
-    if value.get("hasTrack").and_then(|v| v.as_bool()).unwrap_or(false) {
-        let title = value.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if title.trim().is_empty() {
-            return None;
-        }
-        let artist = value.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let duration = value.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(0);
-        return Some((title, artist, duration));
+    let track = state.adb.get_now_playing(false).await;
+    if track.has_track && !track.title.trim().is_empty() {
+        Some((track.title, track.artist, track.duration_ms))
+    } else {
+        None
     }
-    None
 }
 
 use axum::response::IntoResponse as _;
@@ -245,31 +370,21 @@ fn ensure_silence(data_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 async fn fetch_smtc_track(state: &AppState) -> scrcpybar_smtc::SmtcTrack {
-    let url = format!("{}/api/track", state.upstream.trim_end_matches('/'));
-    let value: Option<serde_json::Value> = async {
-        let resp = state.client.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        resp.json().await.ok()
-    }
-    .await;
-    match value {
-        Some(v) => {
-            let art = v.get("albumArtPath").and_then(|x| x.as_str()).unwrap_or("");
-            scrcpybar_smtc::SmtcTrack {
-                connected: v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false),
-                title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                artist: v.get("artist").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                album: v.get("album").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                album_artist: v.get("appName").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                thumbnail_path: if art.is_empty() { None } else { Some(std::path::PathBuf::from(art)) },
-                is_playing: v.get("isPlaying").and_then(|x| x.as_bool()).unwrap_or(false),
-                duration_ms: v.get("durationMs").and_then(|x| x.as_i64()).unwrap_or(0),
-                position_ms: v.get("positionMs").and_then(|x| x.as_i64()).unwrap_or(0),
-            }
-        }
-        None => scrcpybar_smtc::SmtcTrack::default(),
+    let t = state.adb.get_now_playing(false).await;
+    scrcpybar_smtc::SmtcTrack {
+        connected: t.connected,
+        title: t.title,
+        artist: t.artist,
+        album: t.album,
+        album_artist: t.app_name,
+        thumbnail_path: if t.album_art_path.trim().is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(t.album_art_path))
+        },
+        is_playing: t.is_playing,
+        duration_ms: t.duration_ms,
+        position_ms: t.position_ms,
     }
 }
 
@@ -391,6 +506,9 @@ fn json_error(status: StatusCode, message: &str) -> Response {
 }
 
 async fn proxy(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    if state.upstream_self {
+        return json_error(StatusCode::BAD_GATEWAY, "upstream is this process (track routes migrated in-process; static/panel routes arrive at lift)");
+    }
     let method = req.method().clone();
     let path_and_query = req
         .uri()
@@ -441,8 +559,25 @@ fn is_hop_by_bop(name: &HeaderName) -> bool {
     is_hop_by_hop(name)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Debug async state machines for the adb/lyrics call chains are stack-hungry;
+    // default 2 MiB worker stacks overflow. Release fronts shrink this a lot,
+    // but keep headroom in dev too.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
     let port: u16 = std::env::var("FRONTDOOR_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(39283);
     let upstream = std::env::var("SCRCPYBAR_UPSTREAM").unwrap_or_else(|_| "http://127.0.0.1:39281".to_string());
 
@@ -471,7 +606,21 @@ async fn main() {
     let smtc_handle = scrcpybar_smtc::SmtcHandle::start(silence_path);
     let smtc_events_std = smtc_handle.take_event_receiver();
     let smtc_handle = Arc::new(smtc_handle);
-    let state = Arc::new(AppState { upstream: upstream.clone(), client, lyrics, discord, smtc: smtc_handle.clone() });
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    let adb = Arc::new(scrcpybar_adb::AdbService::new(data_dir.clone(), exe_dir));
+    let upstream_self = upstream == format!("http://127.0.0.1:{port}");
+    let state = Arc::new(AppState {
+        upstream: upstream.clone(),
+        client,
+        lyrics,
+        discord,
+        smtc: smtc_handle.clone(),
+        adb,
+        upstream_self,
+    });
     let last_duration = Arc::new(std::sync::Mutex::new(0i64));
     tokio::spawn(smtc_sync_loop(state.clone(), smtc_handle, last_duration.clone()));
     if let Some(std_rx) = smtc_events_std {
@@ -501,6 +650,19 @@ async fn main() {
         .route("/__frontdoor_health", get(|| async { "front-door" }))
         .route("/api/lyrics", get(lyrics_handler))
         .route("/api/discord", get(discord_get).post(discord_post))
+        .route("/api/track", get(track_handler))
+        .route("/api/play-pause", axum::routing::post(play_pause_handler))
+        .route("/api/next", axum::routing::post(next_handler))
+        .route("/api/prev", axum::routing::post(prev_handler))
+        .route("/api/like", axum::routing::post(like_handler))
+        .route("/api/seek", axum::routing::post(seek_handler))
+        .route("/api/rewind", axum::routing::post(rewind_handler))
+        .route("/api/fast-forward", axum::routing::post(fast_forward_handler))
+        .route("/api/seek-position", axum::routing::post(seek_position_handler))
+        .route("/api/volume", axum::routing::post(volume_handler))
+        .route("/api/vol-up", axum::routing::post(vol_up_handler))
+        .route("/api/vol-down", axum::routing::post(vol_down_handler))
+        .route("/api/cover", get(cover_handler))
         .fallback(proxy)
         .layer(from_fn_with_state(state.clone(), guard))
         .with_state(state);
