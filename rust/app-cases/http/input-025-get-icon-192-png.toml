@@ -1,0 +1,12 @@
+[request]
+method = "GET"
+path = "/icon-192.png"
+body = ""
+
+[response]
+status = 200
+binary = true
+optional_headers = []
+
+[response.headers]
+content-type = "image/png"

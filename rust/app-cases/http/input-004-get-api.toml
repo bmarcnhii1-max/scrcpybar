@@ -1,0 +1,8 @@
+[request]
+method = "GET"
+path = "/api/lyrics?t=1&title=Ты%20не%20такая&artist=Валентин%20Стрыкало"
+body = ""
+
+[response]
+status = 400
+optional_headers = []
