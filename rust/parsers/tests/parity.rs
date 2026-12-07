@@ -66,6 +66,43 @@ fn duration_and_bounds_parity() {
 }
 
 #[test]
+fn seekbar_duration_is_after_position_separator() {
+    // Real YTM SeekBar content-desc includes BOTH position and duration,
+    // e.g. UA: "0 minutes 10 seconds of 2 minutes 16 seconds".
+    // The bug read the last 3 numbers as H:MM:SS, turning position seconds
+    // into hours (10s position -> 10:02:16 = 602:16 shown in the widget).
+    let xml = |cd: &str| {
+        format!(r#"<node class="android.widget.SeekBar" content-desc="{cd}" />"#)
+    };
+    // UK words (the reported case), incl. non-breaking spaces as dumped.
+    assert_eq!(
+        parse_duration_from_seekbar(&xml("0\u{a0}хвилин 10\u{a0}секунд з 2\u{a0}хвилини 16\u{a0}секунд")),
+        136_000
+    );
+    // EN words.
+    assert_eq!(
+        parse_duration_from_seekbar(&xml("0 minutes, 10 seconds of 2 minutes, 16 seconds")),
+        136_000
+    );
+    // RU words.
+    assert_eq!(
+        parse_duration_from_seekbar(&xml("0 минут 10 секунд из 2 минуты 16 секунд")),
+        136_000
+    );
+    // Colon forms.
+    assert_eq!(parse_duration_from_seekbar(&xml("0:10 of 2:16")), 136_000);
+    assert_eq!(parse_duration_from_seekbar(&xml("0:10:05 of 1:02:03")), 3_723_000);
+    // Duration-only legacy forms (C# assumption) must keep working.
+    assert_eq!(parse_duration_from_seekbar(&xml("2:16")), 136_000);
+    assert_eq!(parse_duration_from_seekbar(&xml("1:02:03")), 3_723_000);
+    // Hours in word form.
+    assert_eq!(
+        parse_duration_from_seekbar(&xml("0 хвилин 10 секунд з 1 година 2 хвилини 3 секунди")),
+        3_723_000
+    );
+}
+
+#[test]
 fn vectors_parity() {
     let v = expected("expected/vectors.json");
     let get = |k: &str| v.get(k).unwrap().clone();
