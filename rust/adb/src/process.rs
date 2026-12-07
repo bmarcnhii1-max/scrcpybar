@@ -59,11 +59,15 @@ pub async fn capture(
 }
 
 pub async fn run_text(adb_path: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
+    // CREATE_NO_WINDOW: adb.exe (and cmd helpers) must never flash a console
+    // window from this GUI-subsystem tray process (C# used CreateNoWindow=true).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let child = match tokio::process::Command::new(adb_path)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true)
         .spawn()
     {
@@ -90,6 +94,7 @@ pub async fn run_binary(adb_path: &str, args: &[&str], timeout_ms: u64) -> Optio
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000)
         .kill_on_drop(true)
         .spawn()
         .ok()?;
