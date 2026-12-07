@@ -25,14 +25,184 @@ use axum::{
 };
 
 struct AppState {
-    upstream: String,
+    self_base: String,
     client: reqwest::Client,
     lyrics: scrcpybar_lyrics::LyricsService,
     discord: Arc<scrcpybar_discord::DiscordService>,
     #[allow(dead_code)]
     smtc: Arc<scrcpybar_smtc::SmtcHandle>,
     adb: Arc<scrcpybar_adb::AdbService>,
-    upstream_self: bool,
+    lan_token: Option<String>,
+    #[allow(dead_code)]
+    lan_mode: bool,
+}
+
+async fn not_found_handler() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+async fn dashboard_handler() -> Response {
+    Response::builder()
+        .header("content-type", "text/html; charset=utf-8")
+        .body(Body::from(include_str!("../assets/dashboard.html")))
+        .expect("valid response")
+}
+
+async fn manifest_handler() -> Response {
+    axum::Json(serde_json::json!({
+        "name": "Scrcpy Bar",
+        "short_name": "ScrcpyBar",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0a0e14",
+        "theme_color": "#16a34a",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}
+        ]
+    }))
+    .into_response()
+}
+
+fn render_icon(size: u32) -> Option<Vec<u8>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(v) = cache.lock().unwrap().get(&size) {
+        return Some(v.clone());
+    }
+    let png = payloads::applogo_png()?;
+    let img = image::load_from_memory(png).ok()?;
+    let resized = img.resize(size, size, image::imageops::FilterType::CatmullRom);
+    let mut buf: Vec<u8> = Vec::new();
+    use image::ImageEncoder as _;
+    let mut cursor = std::io::Cursor::new(&mut buf);
+    image::codecs::png::PngEncoder::new(&mut cursor)
+        .write_image(resized.to_rgba8().as_raw(), resized.width(), resized.height(), image::ExtendedColorType::Rgba8)
+        .ok()?;
+    cache.lock().unwrap().insert(size, buf.clone());
+    Some(buf)
+}
+
+async fn icon192_handler() -> Response {
+    match render_icon(192) {
+        Some(b) => Response::builder().header("content-type", "image/png").body(Body::from(b)).expect("valid response"),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn icon512_handler() -> Response {
+    match render_icon(512) {
+        Some(b) => Response::builder().header("content-type", "image/png").body(Body::from(b)).expect("valid response"),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn load_or_create_lan_token(data_dir: &std::path::Path) -> String {
+    if let Ok(env) = std::env::var("SCRCPYBAR_LAN_TOKEN") {
+        let t = env.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let path = data_dir.join("lan.token");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let t = text.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let mut buf = [0u8; 16];
+    let generated = unsafe {
+        windows::Win32::Security::Cryptography::BCryptGenRandom(
+            None,
+            &mut buf,
+            windows::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+        .is_ok()
+    };
+    let token = if generated {
+        buf.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    } else {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let seed = format!(
+            "{}{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        h.update(seed.as_bytes());
+        h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&path, &token);
+    token
+}
+
+async fn lan_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let Some(token) = &state.lan_token else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path().to_owned();
+    let is_shell = path == "/";
+    let is_public_read = req.method() == axum::http::Method::GET
+        && (path == "/manifest.webmanifest"
+            || path == "/icon-192.png"
+            || path == "/icon-512.png"
+            || path == "/api/cover");
+    let remote_loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().is_loopback())
+        .unwrap_or(false);
+    if remote_loopback || is_shell || is_public_read {
+        return next.run(req).await;
+    }
+    let provided = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|a| {
+            a.strip_prefix("Bearer ")
+                .or_else(|| a.strip_prefix("bearer "))
+        })
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            req.headers()
+                .get("x-scrcpybar-token")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            req.uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("token=")))
+                .map(|s| s.to_string())
+        });
+    let matches = provided
+        .map(|p| {
+            use sha2::{Digest, Sha256};
+            let mut a = Sha256::new();
+            a.update(token.as_bytes());
+            let mut b = Sha256::new();
+            b.update(p.as_bytes());
+            a.finalize() == b.finalize()
+        })
+        .unwrap_or(false);
+    if matches {
+        next.run(req).await
+    } else {
+        json_error(StatusCode::UNAUTHORIZED, "LAN token required")
+    }
+}
+
+fn primary_lan_ip() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip())
 }
 
 #[derive(serde::Deserialize)]
@@ -409,7 +579,7 @@ async fn smtc_event_loop(
     last_duration: Arc<std::sync::Mutex<i64>>,
 ) {
     while let Some(ev) = rx.recv().await {
-        let base = state.upstream.trim_end_matches('/').to_string();
+        let base = state.self_base.clone();
         let post = |path: String| {
             let client = state.client.clone();
             async move {
@@ -435,22 +605,6 @@ async fn smtc_event_loop(
             scrcpybar_smtc::SmtcEvent::Button(_) => {}
         }
     }
-}
-
-fn is_hop_by_hop(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str().to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-    )
 }
 
 fn is_allowed_host(host: &str) -> bool {
@@ -509,60 +663,6 @@ fn json_error(status: StatusCode, message: &str) -> Response {
         .header("content-type", "application/json")
         .body(Body::from(body))
         .expect("valid response")
-}
-
-async fn proxy(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if state.upstream_self {
-        return json_error(StatusCode::BAD_GATEWAY, "upstream is this process (track routes migrated in-process; static/panel routes arrive at lift)");
-    }
-    let method = req.method().clone();
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|p| p.as_str().to_owned())
-        .unwrap_or_else(|| "/".to_string());
-    let url = format!("{}{path_and_query}", state.upstream.trim_end_matches('/'));
-
-    let mut builder = state.client.request(method, &url);
-    for (name, value) in req.headers().iter() {
-        if !is_hop_by_bop(name) {
-            builder = builder.header(name, value);
-        }
-    }
-
-    let body: Bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
-        Ok(bytes) => bytes,
-        Err(_) => return json_error(StatusCode::BAD_REQUEST, "request body too large"),
-    };
-    let response = builder.body(body).send().await;
-
-    match response {
-        Ok(resp) => {
-            let status = resp.status();
-            let mut headers = HeaderMap::new();
-            for (name, value) in resp.headers().iter() {
-                if !is_hop_by_bop(name) {
-                    headers.insert(name.clone(), value.clone());
-                }
-            }
-            match resp.bytes().await {
-                Ok(bytes) => {
-                    let mut out = Response::builder().status(status).body(Body::from(bytes)).expect("valid response");
-                    out.headers_mut().extend(headers);
-                    out
-                }
-                Err(_) => json_error(StatusCode::BAD_GATEWAY, "upstream body unreadable"),
-            }
-        }
-        Err(e) => {
-            eprintln!("front-door proxy error for {url}: {e}");
-            json_error(StatusCode::BAD_GATEWAY, "upstream unavailable")
-        }
-    }
-}
-
-fn is_hop_by_bop(name: &HeaderName) -> bool {
-    is_hop_by_hop(name)
 }
 
 fn build_runtime() -> tokio::runtime::Runtime {
@@ -706,8 +806,8 @@ async fn async_main(
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
-    let port: u16 = std::env::var("FRONTDOOR_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(39283);
-    let upstream = std::env::var("SCRCPYBAR_UPSTREAM").unwrap_or_else(|_| "http://127.0.0.1:39281".to_string());
+    let lan_mode = std::env::args().any(|a| a == "--lan");
+    let port: u16 = std::env::var("FRONTDOOR_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(39281);
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -729,15 +829,20 @@ async fn async_main(
     let smtc_events_std = smtc_handle.take_event_receiver();
     let smtc_handle = Arc::new(smtc_handle);
     let adb = Arc::new(scrcpybar_adb::AdbService::new(data_dir.clone(), current_exe_dir()));
-    let upstream_self = upstream == format!("http://127.0.0.1:{port}");
+    let lan_token = if lan_mode {
+        Some(load_or_create_lan_token(&data_dir))
+    } else {
+        None
+    };
     let state = Arc::new(AppState {
-        upstream: upstream.clone(),
+        self_base: format!("http://127.0.0.1:{port}"),
         client,
         lyrics,
         discord,
         smtc: smtc_handle.clone(),
         adb,
-        upstream_self,
+        lan_token,
+        lan_mode,
     });
     let last_duration = Arc::new(std::sync::Mutex::new(0i64));
     tokio::spawn(smtc_sync_loop(state.clone(), smtc_handle, last_duration.clone()));
@@ -767,7 +872,10 @@ async fn async_main(
     }
 
     let app = Router::new()
-        .route("/__frontdoor_health", get(|| async { "front-door" }))
+        .route("/", get(dashboard_handler))
+        .route("/manifest.webmanifest", get(manifest_handler))
+        .route("/icon-192.png", get(icon192_handler))
+        .route("/icon-512.png", get(icon512_handler))
         .route("/api/lyrics", get(lyrics_handler))
         .route("/api/discord", get(discord_get).post(discord_post))
         .route("/api/track", get(track_handler))
@@ -783,14 +891,34 @@ async fn async_main(
         .route("/api/vol-up", axum::routing::post(vol_up_handler))
         .route("/api/vol-down", axum::routing::post(vol_down_handler))
         .route("/api/cover", get(cover_handler))
-        .fallback(proxy)
+        .fallback(not_found_handler);
+    let app = if lan_mode {
+        app.layer(from_fn_with_state(state.clone(), lan_guard))
+    } else {
+        app
+    };
+    let lan_token_log = state.lan_token.clone();
+    let app = app
         .layer(from_fn_with_state(state.clone(), guard))
         .with_state(state);
 
-    let addr = format!("127.0.0.1:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind front door");
-    eprintln!("front-door listening on {addr}, upstream {upstream}");
-    axum::serve(listener, app)
+    let bind_ip = if lan_mode { "0.0.0.0" } else { "127.0.0.1" };
+    let addr = format!("{bind_ip}:{port}");
+    if lan_mode {
+        if let Some(token) = &lan_token_log {
+            let hint: String = token.chars().take(6).collect();
+            tracing::info!(
+                "LAN mode: token {hint}… (full value in {})",
+                data_dir.join("lan.token").display()
+            );
+            if let Some(ip) = primary_lan_ip() {
+                tracing::info!("  http://{ip}:{port}/ (append ?token=... from lan.token)");
+            }
+        }
+    }
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind bridge");
+    tracing::info!("ScrcpyBar bridge listening on {addr}");
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
