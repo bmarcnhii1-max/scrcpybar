@@ -166,10 +166,10 @@
                         Style="{StaticResource Subtle}"
                         Background="#15FFFFFF" Foreground="#9CA3AF" BorderThickness="1" BorderBrush="#20FFFFFF"
                         CornerRadius="9" Click="LyricsToggle_Click" ToolTipService.ToolTip="Слова песни"/>
-                <Button x:Name="LyricsRuBtn" Content="RU" FontSize="10" Padding="8,3"
+                <Button x:Name="LyricsLangBtn" Content="RU" FontSize="10" Padding="8,3"
                         Style="{StaticResource Subtle}"
                         Background="#15FFFFFF" Foreground="#9CA3AF" BorderThickness="1" BorderBrush="#20FFFFFF"
-                        CornerRadius="9" Click="LyricsRu_Click" ToolTipService.ToolTip="Перевод строк на русский"/>
+                        CornerRadius="9" Click="LyricsLang_Click" ToolTipService.ToolTip="Язык перевода: RU -> EN -> UA -> оригинал"/>
                 <Border x:Name="StatusBadge" Background="#15FFFFFF" 
                         CornerRadius="10" Padding="8,2" BorderThickness="1" BorderBrush="#20FFFFFF">
                     <StackPanel Orientation="Horizontal" Spacing="5">
@@ -349,7 +349,7 @@
             </StackPanel>
 
             <!-- Refresh Button -->
-            <Button Grid.Column="2" Width="28" Height="28" Padding="0" CornerRadius="14"
+            <Button x:Name="RefreshButton" Grid.Column="2" Width="28" Height="28" Padding="0" CornerRadius="14"
                     Style="{StaticResource Subtle}"
                     Background="Transparent" BorderThickness="0"
                     HorizontalContentAlignment="Center" VerticalContentAlignment="Center"

@@ -105,6 +105,7 @@ namespace ScrcpyBar.Widget
         public WidgetPage()
         {
             this.InitializeComponent();
+            ApplyLanguage();
 
             _timer.Interval = TimeSpan.FromSeconds(1);
             _timer.Tick += async (s, e) =>
@@ -253,9 +254,9 @@ namespace ScrcpyBar.Widget
                 }
 
                 if (StatusDot != null) StatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 239, 68, 68)); // Red
-                if (StatusText != null) StatusText.Text = "Мост офлайн";
-                if (TrackTitleText != null) TrackTitleText.Text = "Служба не запущена";
-                if (TrackArtistText != null) TrackArtistText.Text = "Запусти ScrcpyBar.Bridge";
+                if (StatusText != null) StatusText.Text = L("Мост офлайн", "Bridge offline", "Міст офлайн");
+                if (TrackTitleText != null) TrackTitleText.Text = L("Служба не запущена", "Service not running", "Службу не запущено");
+                if (TrackArtistText != null) TrackArtistText.Text = L("Запусти ScrcpyBar.Bridge", "Start ScrcpyBar.Bridge", "Запусти ScrcpyBar.Bridge");
                 if (TrackAppText != null) TrackAppText.Text = "--";
                 ClearCover();
                 if (MusicIcon != null) MusicIcon.Foreground = new SolidColorBrush(Color.FromArgb(255, 107, 114, 128));
@@ -355,9 +356,9 @@ namespace ScrcpyBar.Widget
             if (!connected)
             {
                 StatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 239, 68, 68));
-                StatusText.Text = "Нет телефона";
-                TrackTitleText.Text = "Телефон не подключен";
-                TrackArtistText.Text = "Включи отладку по USB";
+                StatusText.Text = L("Нет телефона", "No phone", "Немає телефону");
+                TrackTitleText.Text = L("Телефон не подключен", "Phone not connected", "Телефон не підключено");
+                TrackArtistText.Text = L("Включи отладку по USB", "Enable USB debugging", "Увімкни налагодження USB");
                 TrackAppText.Text = "--";
                 ClearCover();
                 MusicIcon.Foreground = new SolidColorBrush(Color.FromArgb(255, 107, 114, 128));
@@ -378,10 +379,10 @@ namespace ScrcpyBar.Widget
             }
 
             StatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 16, 185, 129)); // Green
-            StatusText.Text = "Онлайн";
+            StatusText.Text = L("Онлайн", "Online", "Онлайн");
 
-                TrackTitleText.Text = string.IsNullOrWhiteSpace(title) ? "Нет трека" : title;
-                TrackArtistText.Text = string.IsNullOrWhiteSpace(artist) ? (hasTrack ? "" : "Запусти музыку на телефоне")
+                TrackTitleText.Text = string.IsNullOrWhiteSpace(title) ? L("Нет трека", "No track", "Немає трека") : title;
+                TrackArtistText.Text = string.IsNullOrWhiteSpace(artist) ? (hasTrack ? "" : L("Запусти музыку на телефоне", "Play music on your phone", "Запусти музику на телефоні"))
                     : IsDuplicateArtist(title, artist) ? "" : artist;
                 TrackAppText.Text = appName;
 
@@ -541,17 +542,16 @@ namespace ScrcpyBar.Widget
 
         // ---------------------------------------------------------------- karaoke lyrics
 
-        private bool _lyricsRu;
+        // Interface language: "ru" (default), "en" or "uk". The header button cycles
+        // it; lyrics translation follows the same language.
+        private string _uiLang = "ru";
 
-        private void LyricsRu_Click(object sender, RoutedEventArgs e)
+        private void LyricsLang_Click(object sender, RoutedEventArgs e)
         {
-            _lyricsRu = !_lyricsRu;
-            LyricsRuBtn.Background = _lyricsRu
-                ? new SolidColorBrush(Color.FromArgb(255, 16, 124, 65))
-                : new SolidColorBrush(Color.FromArgb(21, 255, 255, 255));
-            LyricsRuBtn.Foreground = _lyricsRu
-                ? new SolidColorBrush(Color.FromArgb(255, 255, 255, 255))
-                : new SolidColorBrush(Color.FromArgb(255, 156, 163, 175));
+            _uiLang = _uiLang == "ru" ? "en" : _uiLang == "en" ? "uk" : "ru";
+            UpdateLyricsLangButton();
+            ApplyLanguage();
+            _ = FetchTrackAsync();
 
             if (!_lyricsEnabled)
             {
@@ -563,6 +563,38 @@ namespace ScrcpyBar.Widget
             _lyricsKey = "";
             TrackLyricsKey(!string.IsNullOrWhiteSpace(_currentTitle), _currentTitle, _currentArtist);
             UpdateKaraoke();
+        }
+
+        private void UpdateLyricsLangButton()
+        {
+            LyricsLangBtn.Content = _uiLang == "en" ? "EN" : _uiLang == "uk" ? "UA" : "RU";
+            LyricsLangBtn.Background = new SolidColorBrush(Color.FromArgb(255, 16, 124, 65));
+            LyricsLangBtn.Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 255, 255));
+        }
+
+        /// <summary>Pick a UI string by interface language (argument order: ru, en, uk).</summary>
+        private string L(string ru, string en, string uk)
+            => _uiLang == "en" ? en : _uiLang == "uk" ? uk : ru;
+
+        /// <summary>Repaints all static chrome strings in the current interface language.</summary>
+        private void ApplyLanguage()
+        {
+            LyricsToggleBtn.Content = L("Текст", "Lyrics", "Текст");
+            ToolTipService.SetToolTip(LyricsToggleBtn, L("Слова песни", "Song lyrics", "Слова пісні"));
+            ToolTipService.SetToolTip(LyricsLangBtn, L("Язык интерфейса и перевода", "Interface & translation language", "Мова інтерфейсу та перекладу"));
+            ToolTipService.SetToolTip(PrevButton, L("Предыдущий трек", "Previous track", "Попередній трек"));
+            ToolTipService.SetToolTip(NextButton, L("Следующий трек", "Next track", "Наступний трек"));
+            ToolTipService.SetToolTip(PlayButton, L("Пауза / Воспроизведение", "Pause / Play", "Пауза / Відтворення"));
+            ToolTipService.SetToolTip(LikeButton, L("Нравится", "Like", "Подобається"));
+            ToolTipService.SetToolTip(RefreshButton, L("Обновить вручную", "Refresh manually", "Оновити вручну"));
+            string lineTip = L("Нажми — перейти к этой строке", "Click to jump to this line", "Натисни — перейти до цього рядка");
+            ToolTipService.SetToolTip(LyricPrev, lineTip);
+            ToolTipService.SetToolTip(LyricCurHost, lineTip);
+            ToolTipService.SetToolTip(LyricNext, lineTip);
+            if (string.IsNullOrEmpty(_lyricsKey))
+            {
+                LyricsStatus.Text = L("Слова песни", "Song lyrics", "Слова пісні");
+            }
         }
 
         private void LyricsToggle_Click(object sender, RoutedEventArgs e)
@@ -598,7 +630,8 @@ namespace ScrcpyBar.Widget
             {
                 var values = ApplicationData.Current.LocalSettings.Values;
                 values["LyricsEnabled"] = _lyricsEnabled;
-                values["LyricsRu"] = _lyricsRu;
+                values["UiLang"] = _uiLang;
+                values["LyricsLang"] = _uiLang;
             }
             catch { }
         }
@@ -609,9 +642,18 @@ namespace ScrcpyBar.Widget
             try
             {
                 var values = ApplicationData.Current.LocalSettings.Values;
-                if (values.TryGetValue("LyricsRu", out var ru) && ru is bool)
+                var savedLang = values.TryGetValue("UiLang", out var lv) ? lv as string : null;
+                if (savedLang != "ru" && savedLang != "en" && savedLang != "uk")
                 {
-                    _lyricsRu = (bool)ru;
+                    savedLang = values.TryGetValue("LyricsLang", out var lv2) ? lv2 as string : null;
+                }
+                if (savedLang == "ru" || savedLang == "en" || savedLang == "uk")
+                {
+                    _uiLang = savedLang;
+                }
+                else if (values.TryGetValue("LyricsRu", out var ru) && ru is bool && (bool)ru)
+                {
+                    _uiLang = "ru";
                 }
 
                 if (values.TryGetValue("LyricsEnabled", out var en) && en is bool && (bool)en)
@@ -623,12 +665,8 @@ namespace ScrcpyBar.Widget
                     SetLyricsEnabled(false);
                 }
 
-                LyricsRuBtn.Background = _lyricsRu
-                    ? new SolidColorBrush(Color.FromArgb(255, 16, 124, 65))
-                    : new SolidColorBrush(Color.FromArgb(21, 255, 255, 255));
-                LyricsRuBtn.Foreground = _lyricsRu
-                    ? new SolidColorBrush(Color.FromArgb(255, 255, 255, 255))
-                    : new SolidColorBrush(Color.FromArgb(255, 156, 163, 175));
+                UpdateLyricsLangButton();
+                ApplyLanguage();
             }
             catch { }
         }
@@ -661,7 +699,7 @@ namespace ScrcpyBar.Widget
 
             if (!hasTrack)
             {
-                LyricsStatus.Text = "Нет трека";
+                LyricsStatus.Text = L("Нет трека", "No track", "Немає трека");
                 return;
             }
 
@@ -687,10 +725,7 @@ namespace ScrcpyBar.Widget
                 // Scoped to the exact track the widget shows: right after a track switch the
                 // bridge's "now playing" can still be the previous song.
                 var query = new System.Text.StringBuilder("?t=").Append(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                if (_lyricsRu)
-                {
-                    query.Append("&lang=ru");
-                }
+                query.Append("&lang=").Append(_uiLang);
                 if (requestedKey.Length > 0)
                 {
                     query.Append("&title=").Append(Uri.EscapeDataString(_currentTitle));
@@ -705,7 +740,7 @@ namespace ScrcpyBar.Widget
                 {
                     if (requestedKey == _lyricsKey)
                     {
-                        LyricsStatus.Text = "Слова недоступны";
+                        LyricsStatus.Text = L("Слова недоступны", "Lyrics unavailable", "Слова недоступні");
                         _lyricsUnavailable = true;
                     }
                     else
@@ -727,7 +762,7 @@ namespace ScrcpyBar.Widget
                 if (requestedKey == _lyricsKey)
                 {
                     _lyricsUnavailable = false;
-                    LyricsStatus.Text = "Инструментальная композиция";
+                    LyricsStatus.Text = L("Инструментальная композиция", "Instrumental track", "Інструментальна композиція");
                     SetCurrentLine("");
                 }
                 else
@@ -744,7 +779,7 @@ namespace ScrcpyBar.Widget
                     _lyricsUnavailable = true;
                     // Same track, genuinely nothing: clear the lines too, or the panel
                     // keeps showing stale lyrics under a "not found" label.
-                    LyricsStatus.Text = "Слова не найдены";
+                    LyricsStatus.Text = L("Слова не найдены", "Lyrics not found", "Слова не знайдено");
                     ShowKaraokeLines();
                     _lyrics.Clear();
                     _karaokeText = "";
@@ -856,8 +891,8 @@ namespace ScrcpyBar.Widget
                 // the label names it so a masked line is not a mystery.
                 string versionSuffix = string.IsNullOrEmpty(version) ? "" : " " + version;
                 LyricsStatus.Text = synced
-                    ? "Синхронные слова" + versionSuffix + " · " + source
-                    : "Слова песни" + versionSuffix + " · " + source;
+                    ? L("Синхронные слова", "Synced lyrics", "Синхронні слова") + versionSuffix + " · " + source
+                    : L("Слова песни", "Song lyrics", "Слова пісні") + versionSuffix + " · " + source;
 
                 if (_lyrics.Count == 0)
                 {
@@ -879,7 +914,7 @@ namespace ScrcpyBar.Widget
             {
                 if (requestedKey == _lyricsKey)
                 {
-                    LyricsStatus.Text = "Слова недоступны";
+                    LyricsStatus.Text = L("Слова недоступны", "Lyrics unavailable", "Слова недоступні");
                     _lyricsUnavailable = true;
                 }
                 else

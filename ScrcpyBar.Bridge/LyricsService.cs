@@ -105,10 +105,11 @@ public class LyricsService
     {
         var (rawTitle, rawArtist) = CleanNames(title, artist);
 
-        // Russian translation rides on top of the resolved lyrics.
-        if (string.Equals(lang, "ru", StringComparison.OrdinalIgnoreCase))
+        // Translation (ru/en/uk) rides on top of the resolved lyrics.
+        string? targetLang = lang?.Trim().ToLowerInvariant();
+        if (targetLang == "ru" || targetLang == "en" || targetLang == "uk")
         {
-            return await GetTranslatedAsync(rawTitle, rawArtist, durationMs, forceRefresh, ct);
+            return await GetTranslatedAsync(rawTitle, rawArtist, durationMs, forceRefresh, targetLang, ct);
         }
 
         string cleanTitle = Clean(rawTitle);
@@ -202,14 +203,15 @@ public class LyricsService
         // widget have to retry once the pause expires.
         if (fetched.Source != "unavailable")
         {
-            if (_memory.Count > 500)
+            if (_memory.Count > 200)
             {
                 // Drop the negative entries first: found lyrics are cheap to re-read from disk.
+                // 200 kept entries bound the retained heap (each entry holds full timed lines).
                 foreach (var stale in _memory.Where(kv => !kv.Value.Result.Found).Select(kv => kv.Key).ToList())
                 {
                     _memory.TryRemove(stale, out _);
                 }
-                if (_memory.Count > 500)
+                if (_memory.Count > 200)
                 {
                     _memory.Clear();
                 }
@@ -311,15 +313,15 @@ public class LyricsService
     /// Russian translation of resolved lyrics, cached separately. Lines keep their
     /// timings; word timings are dropped so the fill degrades to linear.
     /// </summary>
-    private async Task<LyricsResult> GetTranslatedAsync(string rawTitle, string rawArtist, long durationMs, bool forceRefresh, CancellationToken ct = default)
+    private async Task<LyricsResult> GetTranslatedAsync(string rawTitle, string rawArtist, long durationMs, bool forceRefresh, string lang, CancellationToken ct = default)
     {
         var baseResult = await GetAsync(rawTitle, rawArtist, durationMs, forceRefresh, ct: ct);
-        if (!baseResult.Found || baseResult.Lines.Count == 0 || LooksRussian(baseResult.Lines))
+        if (!baseResult.Found || baseResult.Lines.Count == 0 || LooksLikeTarget(baseResult.Lines, lang))
         {
             return baseResult;
         }
 
-        string tkey = "ru|" + BuildKey(rawArtist, rawTitle, durationMs);
+        string tkey = lang + "|" + BuildKey(rawArtist, rawTitle, durationMs);
         if (!forceRefresh && _memory.TryGetValue(tkey, out var cached) && cached.Result.Found)
         {
             return cached.Result;
@@ -352,7 +354,7 @@ public class LyricsService
         }
         _translationAttempts[tkey] = DateTime.UtcNow;
 
-        var translated = await TranslateLinesAsync(baseResult.Lines.Select(line => line.Text).ToList(), ct);
+        var translated = await TranslateLinesAsync(baseResult.Lines.Select(line => line.Text).ToList(), lang, ct);
         if (translated == null)
         {
             return baseResult;
@@ -381,46 +383,74 @@ public class LyricsService
         return result;
     }
 
-    private static bool LooksRussian(List<LyricLine> lines)
+    /// <summary>
+    /// True when the base lyrics already look like the target language (translating
+    /// them would be a no-op or worse). RU: cyrillic-dominant. UK: cyrillic with
+    /// Ukrainian-only letters (і/ї/є/ґ) and no Russian-only ones (ы/э/ъ/ё).
+    /// EN: at least ~90% Latin letters.
+    /// </summary>
+    private static bool LooksLikeTarget(List<LyricLine> lines, string lang)
     {
-        long cyrillic = 0, letters = 0;
+        long cyrillic = 0, letters = 0, ukrainian = 0, russianOnly = 0;
         foreach (var line in lines)
         {
             foreach (char c in line.Text)
             {
-                if (char.IsLetter(c))
+                if (!char.IsLetter(c))
                 {
-                    letters++;
-                    if (c >= 'Ѐ' && c <= 'џ' || c == 'Ё' || c == 'ё')
+                    continue;
+                }
+                letters++;
+                if (c >= 'Ѐ' && c <= 'џ' || c == 'Ё' || c == 'ё')
+                {
+                    cyrillic++;
+                    if (c == 'і' || c == 'ї' || c == 'є' || c == 'ґ' ||
+                        c == 'І' || c == 'Ї' || c == 'Є' || c == 'Ґ')
                     {
-                        cyrillic++;
+                        ukrainian++;
+                    }
+                    if (c == 'ы' || c == 'э' || c == 'ъ' || c == 'ё' ||
+                        c == 'Ы' || c == 'Э' || c == 'Ъ' || c == 'Ё')
+                    {
+                        russianOnly++;
                     }
                 }
             }
         }
-        return letters > 0 && cyrillic * 4 >= letters;
+        if (letters == 0)
+        {
+            return false;
+        }
+        return lang switch
+        {
+            "ru" => cyrillic * 4 >= letters,
+            "uk" => ukrainian > 0 && russianOnly == 0 && cyrillic * 2 >= letters,
+            "en" => (letters - cyrillic) * 10 >= letters * 9,
+            _ => false
+        };
     }
 
     /// <summary>Machine translation via the unofficial Google endpoint, batched. Null on failure.</summary>
     /// <summary>Machine translation, batched. Google first, MyMemory as fallback. Null on failure.</summary>
-    private async Task<List<string>?> TranslateLinesAsync(List<string> texts, CancellationToken ct = default)
+    private async Task<List<string>?> TranslateLinesAsync(List<string> texts, string lang, CancellationToken ct = default)
     {
-        var viaGoogle = await TranslateGoogleAsync(texts, ct);
+        var viaGoogle = await TranslateGoogleAsync(texts, lang, ct);
         if (viaGoogle != null)
         {
             return viaGoogle;
         }
-        return await TranslateMyMemoryAsync(texts, ct);
+        // MyMemory fallback is wired for en->ru only (source detection there is weak).
+        return lang == "ru" ? await TranslateMyMemoryAsync(texts, lang, ct) : null;
     }
 
-    private async Task<List<string>?> TranslateGoogleAsync(List<string> texts, CancellationToken ct = default)
+    private async Task<List<string>?> TranslateGoogleAsync(List<string> texts, string lang, CancellationToken ct = default)
     {
         var translated = new List<string>();
         foreach (string chunkRaw in ChunkLines(texts, 3500))
         {
             string chunk = chunkRaw.Replace("\r\n", "\n").Replace('\r', '\n');
             int expected = chunk.Split('\n').Length;
-            string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=" +
+            string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" + lang + "&dt=t&q=" +
                 Uri.EscapeDataString(chunk);
             string? blob = await TranslateFetchAsync(url, body =>
             {
@@ -450,7 +480,7 @@ public class LyricsService
         return translated.Count == texts.Count ? translated : null;
     }
 
-    private async Task<List<string>?> TranslateMyMemoryAsync(List<string> texts, CancellationToken ct = default)
+    private async Task<List<string>?> TranslateMyMemoryAsync(List<string> texts, string lang, CancellationToken ct = default)
     {
         // MyMemory needs an explicit source language and ~450 chars per request:
         // English-only fallback for when Google throttles us.
@@ -464,7 +494,7 @@ public class LyricsService
             string chunk = chunkRaw.Replace("\r\n", "\n").Replace('\r', '\n');
             int expected = chunk.Split('\n').Length;
             string url = "https://api.mymemory.translated.net/get?q=" +
-                Uri.EscapeDataString(chunk) + "&langpair=en|ru";
+                Uri.EscapeDataString(chunk) + "&langpair=en|" + lang;
             string? blob = await TranslateFetchAsync(url, body =>
             {
                 using var doc = JsonDocument.Parse(body);

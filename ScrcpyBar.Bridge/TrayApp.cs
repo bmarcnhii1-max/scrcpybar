@@ -23,6 +23,7 @@ public sealed class TrayApp : ApplicationContext
     private readonly Task _hostStart;
     private readonly NotifyIcon _tray;
     private readonly System.Windows.Forms.Timer _ping;
+    private int _trayReasserts;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(3) };
 
     public TrayApp(WebApplication app, Task hostStart)
@@ -119,6 +120,7 @@ public sealed class TrayApp : ApplicationContext
             }
 
             statusItem.Text = "Работает — " + DashboardUrl;
+            _tray.Visible = true;
             _tray.Text = "ScrcpyBar — работает";
             _tray.ShowBalloonTip(
                 4000,
@@ -132,6 +134,15 @@ public sealed class TrayApp : ApplicationContext
         {
             try
             {
+                if (_trayReasserts < 4)
+                {
+                    _trayReasserts++;
+                    // At logon the shell/tray may not be ready when the icon registers and
+                    // Shell_NotifyIcon then drops it silently (autostart "no tray icon").
+                    // Re-register a few times during the first seconds of life.
+                    _tray.Visible = false;
+                    _tray.Visible = true;
+                }
                 using var response = await _http.GetAsync(DashboardUrl + "/api/track");
                 statusItem.Text = response.IsSuccessStatusCode
                     ? "Работает — " + DashboardUrl
@@ -146,10 +157,17 @@ public sealed class TrayApp : ApplicationContext
         };
         _ping.Start();
 
-        // First run (or the widget is gone): offer the one-window setup.
-        if (!SetupResources.IsSetupDone() && !SetupResources.IsWidgetInstalled())
+        // First run (or the widget is gone): offer the one-window setup. Never let a
+        // setup problem kill the tray loop before Application.Run starts pumping.
+        try
         {
-            ShowSetup();
+            if (!SetupResources.IsSetupDone() && !SetupResources.IsWidgetInstalled())
+            {
+                ShowSetup();
+            }
+        }
+        catch
+        {
         }
     }
 
