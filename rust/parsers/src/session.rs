@@ -191,14 +191,67 @@ pub fn parse_duration_from_seekbar(xml: &str) -> i64 {
         return 0;
     }
     static SEEK_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let seek_re = SEEK_RE.get_or_init(|| Regex::new(r#"class="android\.widget\.SeekBar"[^>]*content-desc="([^"]*)""#).unwrap());
-    let content = match seek_re.captures(xml) {
+    let seek_re = SEEK_RE.get_or_init(|| {
+        Regex::new(r#"class="android\.widget\.SeekBar"[^>]*content-desc="([^"]*)""#).unwrap()
+    });
+    let content_raw = match seek_re.captures(xml) {
         Some(cap) => cap[1].to_string(),
         None => return 0,
     };
+    // uiautomator uses non-breaking spaces between a number and its unit.
+    let content: String = content_raw
+        .chars()
+        .map(|c| if c == '\u{a0}' { ' ' } else { c })
+        .collect();
+
+    // The content-desc is "<position> of <duration>" (YTM, all locales), NOT
+    // the duration alone: "0 хвилин 10 секунд з 2 хвилини 16 секунд".
+    // Reading the last 3 numbers as H:MM:SS turned the position seconds
+    // into hours (probed at 10s -> "10:02:16" = 602:16 in the widget).
+    // So: take only the part after the last separator, then parse that.
+    static SEP_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let sep_re = SEP_RE.get_or_init(|| {
+        Regex::new(r"(?i)\s+(?:of|from|von|sur|із|из|з)\s+").unwrap()
+    });
+    let tail_start = sep_re
+        .find_iter(&content)
+        .last()
+        .map(|m| m.end())
+        .unwrap_or(0);
+    let tail = &content[tail_start..];
+
+    // Word form: "2 minutes, 16 seconds" / "1 година 2 хвилини 3 секунди".
+    // Classify by unit stem (EN/RU/UA declensions share prefixes).
+    static UNIT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let unit_re = UNIT_RE.get_or_init(|| {
+        Regex::new(r"(\d+)\s*([A-Za-zА-Яа-яЁёІіЇїЄє]+)").unwrap()
+    });
+    let (mut hours, mut minutes, mut seconds) = (0i64, 0i64, 0i64);
+    let (mut pairs, mut unclassified) = (0usize, false);
+    for cap in unit_re.captures_iter(tail) {
+        let Ok(value) = cap[1].parse::<i64>() else { continue };
+        let word = cap[2].to_lowercase();
+        if word.starts_with("hour") || word.starts_with("годин") || word.starts_with("час") || word == "h" {
+            hours += value;
+            pairs += 1;
+        } else if word.starts_with("min") || word.starts_with("хвил") || word.starts_with("мин") {
+            minutes += value;
+            pairs += 1;
+        } else if word.starts_with("sec") || word.starts_with("сек") {
+            seconds += value;
+            pairs += 1;
+        } else {
+            unclassified = true;
+        }
+    }
+    if pairs > 0 && !unclassified {
+        return ((hours * 3600) + (minutes * 60) + seconds).max(0) * 1000;
+    }
+
+    // Colon / plain form on the duration tail only: "2:16" or "1:02:03".
     static NUM_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let num_re = NUM_RE.get_or_init(|| Regex::new(r"\d+").unwrap());
-    let numbers: Vec<&str> = num_re.find_iter(&content).map(|m| m.as_str()).collect();
+    let numbers: Vec<&str> = num_re.find_iter(tail).map(|m| m.as_str()).collect();
     if numbers.len() < 2 {
         return 0;
     }
