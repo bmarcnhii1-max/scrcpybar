@@ -12,7 +12,7 @@ Front-door port during transition: 39283 (proxies to C# on 39281). Lift binds 39
 |---|---|---|
 | 0 | Branch, workspace, research, SMTC spike | done 2026-12-07 (spike: windows-rs direct, ADR-015) |
 | 1 | Golden HTTP record | open |
-| 2 | Front door | open |
+| 2 | Front door | done 2026-12-07 (hand-written; scaffold refused on hardcoded C# port) |
 | 3 | parsers crate (fixture parity) | open |
 | 4 | lyrics unit + route | open |
 | 5 | discord unit | open |
