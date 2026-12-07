@@ -1,0 +1,11 @@
+[request]
+method = "POST"
+path = "/api/seek-position?positionMs=-5&durationMs=200000"
+body = ""
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"

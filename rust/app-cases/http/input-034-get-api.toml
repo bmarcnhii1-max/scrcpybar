@@ -1,0 +1,14 @@
+[request]
+method = "GET"
+path = "/api/track"
+body = ""
+
+[request.headers]
+Host = "evil.example"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"

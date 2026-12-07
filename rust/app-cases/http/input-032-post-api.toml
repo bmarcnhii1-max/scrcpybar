@@ -1,0 +1,14 @@
+[request]
+method = "POST"
+path = "/api/next"
+body = ""
+
+[request.headers]
+Origin = "https://evil.example"
+
+[response]
+status = 403
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"

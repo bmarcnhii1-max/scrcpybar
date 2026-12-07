@@ -1,0 +1,11 @@
+[request]
+method = "GET"
+path = "/api/lyrics?t=2&title=Zxqwv%20Nonexistent%20Track%2099&artist=Nobody%20At%20All"
+body = ""
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-type = "application/json; charset=utf-8"

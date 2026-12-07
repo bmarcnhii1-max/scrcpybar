@@ -1,0 +1,8 @@
+[request]
+method = "GET"
+path = "/api/nope"
+body = ""
+
+[response]
+status = 404
+optional_headers = []

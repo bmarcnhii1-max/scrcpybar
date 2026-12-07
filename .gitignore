@@ -31,3 +31,7 @@ lan.token
 
 ## Prebuilt artifacts — distribute via GitHub Releases, not git
 build/
+
+.superpowers/
+target/
+rust/app-cases/replay-report.md

@@ -1,0 +1,50 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "scrcpybar.bridge",
+  "run": [
+    "build\\ScrcpyBar.Bridge.exe",
+    "--console"
+  ],
+  "timeout_secs": 900,
+  "http": {
+    "port": 39281,
+    "pace_ms": 1500,
+    "ready_request": "GET /api/track"
+  },
+  "recorded": [
+    "input-001-get-api",
+    "input-002-get-api",
+    "input-003-get-api",
+    "input-004-get-api",
+    "input-005-get-api",
+    "input-006-get-api",
+    "input-007-post-api",
+    "input-008-post-api",
+    "input-009-post-api",
+    "input-010-post-api",
+    "input-011-post-api",
+    "input-012-post-api",
+    "input-013-post-api",
+    "input-014-post-api",
+    "input-015-post-api",
+    "input-016-post-api",
+    "input-017-post-api",
+    "input-018-post-api",
+    "input-019-post-api",
+    "input-020-get-api",
+    "input-021-post-api",
+    "input-022-get-api",
+    "input-023-post-api",
+    "input-024-get-manifest-webmanifest",
+    "input-025-get-icon-192-png",
+    "input-026-get-icon-512-png",
+    "input-027-get-root",
+    "input-028-get-api",
+    "input-029-post-api",
+    "input-030-post-api",
+    "input-031-get-api",
+    "input-032-post-api",
+    "input-033-get-api",
+    "input-034-get-api"
+  ]
+}
