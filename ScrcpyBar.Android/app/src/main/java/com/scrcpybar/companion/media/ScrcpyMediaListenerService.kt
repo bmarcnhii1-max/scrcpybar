@@ -36,20 +36,28 @@ class ScrcpyMediaListenerService : NotificationListenerService() {
         publishHints()
     }
 
+    // activeNotifications is a binder call and the scan is O(all notifications):
+    // keep both off the main thread that delivers the callbacks.
+    private val workExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "scrcpybar-hints").apply { isDaemon = true }
+    }
+
     private fun publishHints() {
-        val active = runCatching { activeNotifications }.getOrNull() ?: return
-        val hints = LinkedHashMap<String, MediaRepository.NotificationHint>()
-        for (sbn in active) {
-            if (sbn.packageName == packageName) continue
-            val notification = sbn.notification ?: continue
-            val extras = notification.extras ?: continue
-            // Only media-style notifications: EXTRA_TITLE/EXTRA_TEXT on arbitrary
-            // notifications (messages, mail) must never leak over /state.
-            if (extras.containsKey(Notification.EXTRA_MEDIA_SESSION)) {
-                hints[sbn.packageName] = readHint(extras)
+        workExecutor.execute {
+            val active = runCatching { activeNotifications }.getOrNull() ?: return@execute
+            val hints = LinkedHashMap<String, MediaRepository.NotificationHint>()
+            for (sbn in active) {
+                if (sbn.packageName == packageName) continue
+                val notification = sbn.notification ?: continue
+                val extras = notification.extras ?: continue
+                // Only media-style notifications: EXTRA_TITLE/EXTRA_TEXT on arbitrary
+                // notifications (messages, mail) must never leak over /state.
+                if (extras.containsKey(Notification.EXTRA_MEDIA_SESSION)) {
+                    hints[sbn.packageName] = readHint(extras)
+                }
             }
+            repository.updateNotificationHints(hints)
         }
-        repository.updateNotificationHints(hints)
     }
 
     private fun readHint(extras: Bundle): MediaRepository.NotificationHint {

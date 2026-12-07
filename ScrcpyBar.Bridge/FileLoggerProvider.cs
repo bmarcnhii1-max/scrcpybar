@@ -31,6 +31,10 @@ public sealed class FileLoggerProvider : ILoggerProvider
             Directory.CreateDirectory(_dir);
             RotateIfNeeded();
             _writer = new StreamWriter(_path, append: true) { AutoFlush = true };
+            // Start from the size already on disk: counting only this process's
+            // writes let an appended log reach ~10 MB before the first rotation.
+            var existing = new FileInfo(_path);
+            _written = existing.Exists ? existing.Length : 0;
         }
         catch
         {
@@ -83,7 +87,8 @@ public sealed class FileLoggerProvider : ILoggerProvider
             try
             {
                 _writer.WriteLine(line);
-                _written += line.Length + 2;
+                // Count bytes, not chars: Cyrillic lines are 2 bytes per char in UTF-8.
+                _written += System.Text.Encoding.UTF8.GetByteCount(line) + 2;
                 if (_written > MaxLogBytes)
                 {
                     _writer.Dispose();

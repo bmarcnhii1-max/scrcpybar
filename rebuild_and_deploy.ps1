@@ -23,6 +23,7 @@ if (-not $msbuild) {
 & $msbuild $project /t:Rebuild /p:Configuration=Debug /p:Platform=x64 /v:minimal
 if ($LASTEXITCODE -ne 0) { throw "Widget build failed" }
 
+if (-not (Test-Path -LiteralPath $packagesRoot)) { throw "MSIX package not found (build the widget first)" }
 $msix = Get-ChildItem -LiteralPath $packagesRoot -Recurse -Filter "*.msix" -File |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
@@ -55,5 +56,6 @@ $pkg = Get-AppxPackage -Name ScrcpyBar.Widget
 if (-not $pkg) { throw "Widget registration failed" }
 
 CheckNetIsolation.exe LoopbackExempt -a "-n=$($pkg.PackageFamilyName)" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Loopback exemption failed (run as administrator) - the widget will not reach the bridge" }
 Write-Host "Scrcpy Music widget registered: $($pkg.PackageFullName)"
 Write-Host "Open Win+G -> Widgets -> Scrcpy Music"

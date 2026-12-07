@@ -96,13 +96,10 @@ class MainActivity : AppCompatActivity() {
         }
         binding.portInputLayout.error = null
         prefs.port = value
-        MediaApiService.stop(this)
-        // stop is asynchronous: start again only after the socket is gone,
-        // otherwise the new service still binds the old port.
-        binding.rootLayout.postDelayed({
-            MediaApiService.start(this)
-            render()
-        }, 600L)
+        // The service stops a running server bound to the old port and binds the new one
+        // itself; a fixed delay here raced the asynchronous stopService.
+        MediaApiService.start(this)
+        render()
         toast(getString(R.string.toast_port_saved, value))
     }
 
@@ -169,7 +166,8 @@ class MainActivity : AppCompatActivity() {
         val running = MediaApiService.isRunning()
         val port = prefs.port
 
-        binding.portInput.setTextIfChanged(port.toString())
+        // Do not overwrite the field while the user is editing it.
+        if (!binding.portInput.hasFocus()) binding.portInput.setTextIfChanged(port.toString())
         binding.authSwitch.isChecked = prefs.authEnabled
         binding.tokenText.text = if (prefs.authEnabled) prefs.ensureToken() else getString(R.string.token_disabled)
 

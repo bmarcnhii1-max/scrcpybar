@@ -44,6 +44,7 @@ namespace ScrcpyBar.Widget
         }
         private CancellationTokenSource _cts = new CancellationTokenSource();
         private bool _fetchInFlight;
+        private bool _fetchPending;
         private bool _subscribed;
         private readonly Dictionary<FrameworkElement, Storyboard> _animations = new Dictionary<FrameworkElement, Storyboard>();
         // Segoe MDL2 Assets private-use codepoints for the transport glyphs.
@@ -58,6 +59,7 @@ namespace ScrcpyBar.Widget
         private string _coverKey = "";
         private bool _coverLoaded;
         private DateTime _coverAttemptedAt = DateTime.MinValue;
+        private int _coverAttempts;
 
         // --- karaoke lyrics -------------------------------------------------
         // The sweep is driven by CompositionTarget.Rendering (vsync) instead of a
@@ -159,6 +161,7 @@ namespace ScrcpyBar.Widget
                 _widget = new XboxGameBarWidget(widgetArgs, Window.Current.CoreWindow, Frame);
             }
 
+            _cts?.Cancel();
             _cts?.Dispose();
             _cts = new CancellationTokenSource();
             _timer.Start();
@@ -187,6 +190,9 @@ namespace ScrcpyBar.Widget
             }
 
             _cts?.Cancel();
+            _http.Dispose();
+            _lyricsHttp.Dispose();
+            _seekHttp.Dispose();
             foreach (var storyboard in _animations.Values)
             {
                 storyboard.Stop();
@@ -210,13 +216,19 @@ namespace ScrcpyBar.Widget
         {
             if (_fetchInFlight)
             {
+                // Queue instead of dropping: after a seek the UI expects this refresh
+                // to re-anchor, and a poll in flight must not silently eat it.
+                _fetchPending = true;
                 return;
             }
 
             _fetchInFlight = true;
+            // Snapshot the token: filters must test the token this request used,
+            // not whatever _cts field happens to hold when the exception lands.
+            var token = _cts.Token;
             try
             {
-                string payload = await GetUtf8StringAsync(_http, $"{BaseApi}/api/track", _cts.Token);
+                string payload = await GetUtf8StringAsync(_http, $"{BaseApi}/api/track", token);
                 if (JsonObject.TryParse(payload, out JsonObject json))
                 {
                     ApplyTrackData(json);
@@ -230,12 +242,12 @@ namespace ScrcpyBar.Widget
                     _ = FetchLyricsAsync();
                 }
             }
-            catch (TaskCanceledException) when (_cts.IsCancellationRequested)
+            catch (TaskCanceledException) when (token.IsCancellationRequested)
             {
             }
             catch
             {
-                if (_cts.IsCancellationRequested)
+                if (token.IsCancellationRequested)
                 {
                     return;
                 }
@@ -251,6 +263,11 @@ namespace ScrcpyBar.Widget
             finally
             {
                 _fetchInFlight = false;
+                if (_fetchPending)
+                {
+                    _fetchPending = false;
+                    _ = FetchTrackAsync();
+                }
             }
         }
 
@@ -277,13 +294,29 @@ namespace ScrcpyBar.Widget
 
         private static async Task<string> GetUtf8StringAsync(HttpResponseMessage response, CancellationToken ct = default)
         {
-            byte[] bytes = await response.Content.ReadAsByteArrayAsync();
-            if (bytes.Length > 5 * 1024 * 1024)
+            const int limit = 5 * 1024 * 1024;
+            if (response.Content.Headers.ContentLength > limit)
             {
                 throw new InvalidOperationException("Response too large");
             }
 
-            return new UTF8Encoding(false).GetString(bytes);
+            // Stream with a hard cap: the previous check ran after the whole body
+            // was already buffered in memory.
+            using (var stream = await response.Content.ReadAsStreamAsync())
+            using (var ms = new MemoryStream())
+            {
+                var buffer = new byte[16 * 1024];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
+                {
+                    if (ms.Length + read > limit)
+                    {
+                        throw new InvalidOperationException("Response too large");
+                    }
+                    ms.Write(buffer, 0, read);
+                }
+                return new UTF8Encoding(false).GetString(ms.ToArray());
+            }
         }
 
         /// <summary>
@@ -330,6 +363,17 @@ namespace ScrcpyBar.Widget
                 MusicIcon.Foreground = new SolidColorBrush(Color.FromArgb(255, 107, 114, 128));
                 PlayIcon.Glyph = GlyphPlay;
                 LikeButton.Visibility = Visibility.Collapsed;
+                // Reset progress: keeping the old duration left the seek bar live
+                // against a track that no longer exists.
+                _durationSeconds = 0;
+                _positionSeconds = 0;
+                _positionMs = 0;
+                _isSeeking = false;
+                _isLiked = null;
+                ProgressPanel.Visibility = Visibility.Collapsed;
+                if (PositionText != null) PositionText.Text = FormatTime(0);
+                if (DurationText != null) DurationText.Text = FormatTime(0);
+                UpdateSeekThumb();
                 return;
             }
 
@@ -380,6 +424,7 @@ namespace ScrcpyBar.Widget
         private void ClearCover()
         {
             _coverKey = "";
+            _coverAttempts = 0;
             _coverLoaded = false;
             CoverImage.Source = null;
             CoverImage.Visibility = Visibility.Collapsed;
@@ -410,6 +455,17 @@ namespace ScrcpyBar.Widget
                 return;
             }
 
+            if (key != _coverKey)
+            {
+                _coverAttempts = 0;
+            }
+            if (_coverAttempts >= 5)
+            {
+                // Give up on this cover instead of re-requesting it every 5s forever.
+                return;
+            }
+            _coverAttempts++;
+
             _coverKey = key;
             _coverAttemptedAt = DateTime.UtcNow;
             _coverLoaded = false;
@@ -418,15 +474,38 @@ namespace ScrcpyBar.Widget
 
             try
             {
-                using (var response = await _http.GetAsync(new Uri($"{BaseApi}/api/cover?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}"), _cts.Token))
+                // _seekHttp (10s): covers routinely outgrow the 2s polling timeout.
+                using (var response = await _seekHttp.GetAsync(new Uri($"{BaseApi}/api/cover?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}"), _cts.Token))
                 {
                     if (!response.IsSuccessStatusCode)
                     {
+                        SeekLog.Write($"cover fetch failed: HTTP {(int)response.StatusCode}");
                         return;
                     }
 
-                    byte[] bytes = await response.Content.ReadAsByteArrayAsync();
-                    if (bytes.Length == 0 || bytes.Length > 10 * 1024 * 1024 || _coverKey != key)
+                    if (response.Content.Headers.ContentLength > 10 * 1024 * 1024)
+                    {
+                        SeekLog.Write("cover fetch failed: response too large");
+                        return;
+                    }
+
+                    byte[] bytes;
+                    using (var stream = await response.Content.ReadAsStreamAsync())
+                    using (var ms = new MemoryStream())
+                    {
+                        var buffer = new byte[16 * 1024];
+                        int read;
+                        while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, _cts.Token)) > 0)
+                        {
+                            if (ms.Length + read > 10 * 1024 * 1024)
+                            {
+                                return;
+                            }
+                            ms.Write(buffer, 0, read);
+                        }
+                        bytes = ms.ToArray();
+                    }
+                    if (bytes.Length == 0 || _coverKey != key)
                     {
                         return;
                     }
@@ -454,8 +533,9 @@ namespace ScrcpyBar.Widget
                 FadeIn(CoverImage, 0, 1, 320);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                SeekLog.Write($"cover fetch failed: {ex.Message}");
             }
         }
 
@@ -468,7 +548,7 @@ namespace ScrcpyBar.Widget
             _lyricsRu = !_lyricsRu;
             LyricsRuBtn.Background = _lyricsRu
                 ? new SolidColorBrush(Color.FromArgb(255, 16, 124, 65))
-                : new SolidColorBrush(Color.FromArgb(255, 21, 255, 255));
+                : new SolidColorBrush(Color.FromArgb(21, 255, 255, 255));
             LyricsRuBtn.Foreground = _lyricsRu
                 ? new SolidColorBrush(Color.FromArgb(255, 255, 255, 255))
                 : new SolidColorBrush(Color.FromArgb(255, 156, 163, 175));
@@ -495,7 +575,7 @@ namespace ScrcpyBar.Widget
             _lyricsEnabled = enabled;
             LyricsToggleBtn.Background = _lyricsEnabled
                 ? new SolidColorBrush(Color.FromArgb(255, 16, 124, 65))
-                : new SolidColorBrush(Color.FromArgb(255, 21, 255, 255));
+                : new SolidColorBrush(Color.FromArgb(21, 255, 255, 255));
             LyricsToggleBtn.Foreground = _lyricsEnabled
                 ? new SolidColorBrush(Color.FromArgb(255, 255, 255, 255))
                 : new SolidColorBrush(Color.FromArgb(255, 156, 163, 175));
@@ -542,6 +622,13 @@ namespace ScrcpyBar.Widget
                 {
                     SetLyricsEnabled(false);
                 }
+
+                LyricsRuBtn.Background = _lyricsRu
+                    ? new SolidColorBrush(Color.FromArgb(255, 16, 124, 65))
+                    : new SolidColorBrush(Color.FromArgb(21, 255, 255, 255));
+                LyricsRuBtn.Foreground = _lyricsRu
+                    ? new SolidColorBrush(Color.FromArgb(255, 255, 255, 255))
+                    : new SolidColorBrush(Color.FromArgb(255, 156, 163, 175));
             }
             catch { }
         }
@@ -570,6 +657,7 @@ namespace ScrcpyBar.Widget
             SetCurrentLine("");
             LyricPrev.Text = "";
             LyricNext.Text = "";
+            ShowKaraokeLines();
 
             if (!hasTrack)
             {
@@ -593,6 +681,7 @@ namespace ScrcpyBar.Widget
             _lyricsLoading = true;
             _lyricsLastAttemptUtc = DateTime.UtcNow;
             string requestedKey = _lyricsKey;
+            var token = _cts.Token;
             try
             {
                 // Scoped to the exact track the widget shows: right after a track switch the
@@ -611,7 +700,7 @@ namespace ScrcpyBar.Widget
                         query.Append("&durationMs=").Append((long)Math.Round(_durationSeconds * 1000));
                     }
                 }
-                string payload = await GetUtf8StringAsync(_lyricsHttp, $"{BaseApi}/api/lyrics{query}", _cts.Token);
+                string payload = await GetUtf8StringAsync(_lyricsHttp, $"{BaseApi}/api/lyrics{query}", token);
                 if (!JsonObject.TryParse(payload, out JsonObject json))
                 {
                     if (requestedKey == _lyricsKey)
@@ -632,12 +721,12 @@ namespace ScrcpyBar.Widget
                 string plain = JString(json, "plain", "");
                 string version = JString(json, "version", "");
                 string source = JString(json, "source", "lrclib");
-                _lyricsUnavailable = !found && !instrumental;
 
             if (instrumental)
             {
                 if (requestedKey == _lyricsKey)
                 {
+                    _lyricsUnavailable = false;
                     LyricsStatus.Text = "Инструментальная композиция";
                     SetCurrentLine("");
                 }
@@ -652,9 +741,11 @@ namespace ScrcpyBar.Widget
             {
                 if (requestedKey == _lyricsKey)
                 {
+                    _lyricsUnavailable = true;
                     // Same track, genuinely nothing: clear the lines too, or the panel
                     // keeps showing stale lyrics under a "not found" label.
                     LyricsStatus.Text = "Слова не найдены";
+                    ShowKaraokeLines();
                     _lyrics.Clear();
                     _karaokeText = "";
                     _prevIndex = -1;
@@ -757,6 +848,7 @@ namespace ScrcpyBar.Widget
                     return;
                 }
 
+                _lyricsUnavailable = false;
                 _lyrics.Clear();
                 _lyrics.AddRange(parsed);
 
@@ -769,15 +861,18 @@ namespace ScrcpyBar.Widget
 
                 if (_lyrics.Count == 0)
                 {
-                    // No timed lyrics: show the plain text instead of an empty panel.
-                    SetCurrentLine(plain);
+                    // No timed lyrics: show the full plain text in its own scrollable
+                    // view. The karaoke current-line label caps at 3 lines and would
+                    // truncate everything past them with no way to scroll.
+                    ShowPlainLyrics(plain);
                 }
                 else
                 {
+                    ShowKaraokeLines();
                     UpdateKaraoke();
                 }
             }
-            catch (TaskCanceledException) when (_cts.IsCancellationRequested)
+            catch (TaskCanceledException) when (token.IsCancellationRequested)
             {
             }
             catch
@@ -807,6 +902,19 @@ namespace ScrcpyBar.Widget
         /// Moves the karaoke highlight to the line that is playing right now and fills the part
         /// of it that has already been sung.
         /// </summary>
+        private void ShowPlainLyrics(string plain)
+        {
+            if (KaraokeLines != null) KaraokeLines.Visibility = Visibility.Collapsed;
+            if (PlainLyricsText != null) PlainLyricsText.Text = plain;
+            if (PlainLyricsViewer != null) PlainLyricsViewer.Visibility = Visibility.Visible;
+        }
+
+        private void ShowKaraokeLines()
+        {
+            if (PlainLyricsViewer != null) PlainLyricsViewer.Visibility = Visibility.Collapsed;
+            if (KaraokeLines != null) KaraokeLines.Visibility = Visibility.Visible;
+        }
+
         private void UpdateKaraoke()
         {
             if (!_lyricsEnabled || _lyrics.Count == 0)
@@ -880,7 +988,7 @@ namespace ScrcpyBar.Widget
             SlideAndFade(LyricPrev, fromOffset: 10, toOpacity: 0.6);
         }
 
-        private static void SlideAndFade(UIElement element, double fromOffset, double toOpacity)
+        private void SlideAndFade(UIElement element, double fromOffset, double toOpacity)
         {
             if (element == null)
             {
@@ -921,9 +1029,13 @@ namespace ScrcpyBar.Widget
             storyboard.Children.Add(fade);
             storyboard.Children.Add(slide);
             storyboard.Begin();
+            if (element is FrameworkElement frameworkElement)
+            {
+                _animations[frameworkElement] = storyboard;
+            }
         }
 
-        private static void FadeIn(Windows.UI.Xaml.UIElement element, double fromOpacity, double toOpacity, uint milliseconds = 280)
+        private void FadeIn(Windows.UI.Xaml.UIElement element, double fromOpacity, double toOpacity, uint milliseconds = 280)
         {
             if (element == null)
             {
@@ -943,6 +1055,10 @@ namespace ScrcpyBar.Widget
             var storyboard = new Storyboard();
             storyboard.Children.Add(fade);
             storyboard.Begin();
+            if (element is FrameworkElement frameworkElement)
+            {
+                _animations[frameworkElement] = storyboard;
+            }
         }
 
         /// <summary>Writes the current line into the lyric text (plain, no timings).</summary>
@@ -992,17 +1108,24 @@ namespace ScrcpyBar.Widget
             {
                 int total = 0;
                 int sung = 0;
-                foreach (var word in line.Words)
+                for (int i = 0; i < line.Words.Count; i++)
                 {
+                    var word = line.Words[i];
                     int len = word.Text.Length;
                     total += len;
-                    if (positionMs >= word.EndMs)
+                    // A missing end time arrives as 0, which used to mark the word
+                    // instantaneously sung. Fall back to the next word's start
+                    // (or the line end) instead of the 0 default.
+                    long wordEnd = word.EndMs > word.TimeMs
+                        ? word.EndMs
+                        : (i + 1 < line.Words.Count ? line.Words[i + 1].TimeMs : lineEndMs);
+                    if (positionMs >= wordEnd)
                     {
                         sung += len;
                     }
-                    else if (positionMs > word.TimeMs && word.EndMs > word.TimeMs)
+                    else if (positionMs > word.TimeMs && wordEnd > word.TimeMs)
                     {
-                        sung += (int)(len * (positionMs - word.TimeMs) / (word.EndMs - word.TimeMs));
+                        sung += (int)(len * (positionMs - word.TimeMs) / (wordEnd - word.TimeMs));
                     }
                 }
                 if (total == 0)
@@ -1225,6 +1348,7 @@ namespace ScrcpyBar.Widget
             }
 
             _isSeeking = false;
+            TrackProgress.Value = _positionSeconds;
             PositionText.Text = FormatTime(_positionSeconds);
             UpdateSeekThumb();
         }
@@ -1336,11 +1460,6 @@ namespace ScrcpyBar.Widget
                 total = 0;
             }
 
-            if (total > 35999)
-            {
-                total = 599;
-            }
-
             if (total >= 3600)
             {
                 return $"{total / 3600}:{(total % 3600) / 60:00}:{total % 60:00}";
@@ -1371,7 +1490,7 @@ namespace ScrcpyBar.Widget
                 bool want = !_isLiked.GetValueOrDefault(false);
                 using (var content = new StringContent(string.Empty))
                 {
-                    using (var response = await _http.PostAsync(
+                    using (var response = await _seekHttp.PostAsync(
                         new Uri($"{BaseApi}/api/like?value={want.ToString().ToLowerInvariant()}"), content, _cts.Token))
                     {
                         if (response.IsSuccessStatusCode)
@@ -1431,7 +1550,7 @@ namespace ScrcpyBar.Widget
             {
                 using (var content = new StringContent(string.Empty))
                 {
-                    using (var response = await _http.PostAsync(new Uri($"{BaseApi}/api/{endpoint}"), content, _cts.Token))
+                    using (var response = await _seekHttp.PostAsync(new Uri($"{BaseApi}/api/{endpoint}"), content, _cts.Token))
                     {
                         if (response.IsSuccessStatusCode)
                         {

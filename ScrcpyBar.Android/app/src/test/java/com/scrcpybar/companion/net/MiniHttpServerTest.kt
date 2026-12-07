@@ -186,6 +186,89 @@ class MiniHttpServerTest {
     }
 
     @Test
+    fun `oversized chunk is rejected with 413`() {
+        val request = buildString {
+            append("POST /echo HTTP/1.1\r\nHost: localhost\r\n")
+            append("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            append("1\r\nA\r\n")
+            append("7FFFFFFF\r\n")
+        }
+        assertEquals(413, rawRequest(request).status)
+    }
+
+    @Test
+    fun `a stalled request is disconnected by the request deadline`() {
+        val slow = MiniHttpServer(0, requestDeadlineMs = 300) { HttpResponse.text(200, "ok") }
+        assertTrue(slow.start())
+        try {
+            val socket = Socket("127.0.0.1", slow.boundPort)
+            socket.soTimeout = 5_000
+            socket.getOutputStream().apply {
+                write("GET / HTTP/1.1\r\nHost: localhost\r\n".toByteArray())
+                flush()
+            }
+            val closed = try {
+                socket.getInputStream().read() == -1
+            } catch (e: java.io.IOException) {
+                true
+            }
+            socket.close()
+            assertTrue("server should close a stalled connection", closed)
+        } finally {
+            slow.stop()
+        }
+    }
+
+    @Test
+    fun `many chunked trailers do not desync the next keep-alive request`() {
+        val socket = Socket("127.0.0.1", port)
+        socket.soTimeout = 10_000
+        val output = socket.getOutputStream()
+        val input = BufferedInputStream(socket.getInputStream())
+
+        val first = buildString {
+            append("POST /echo HTTP/1.1\r\nHost: localhost\r\n")
+            append("Transfer-Encoding: chunked\r\n\r\n")
+            append("0\r\n")
+            repeat(200) { append("X-Trailer-$it: v\r\n") }
+            append("\r\n")
+        }
+        output.write(first.toByteArray())
+        output.flush()
+        assertEquals(200, readResponse(input).status)
+
+        output.write("GET /echo?q=second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toByteArray())
+        output.flush()
+        val second = readResponse(input)
+        assertEquals(200, second.status)
+        assertEquals("second", second.json().getString("query"))
+        socket.close()
+    }
+
+    @Test
+    fun `oversized chunked trailers are rejected with 431`() {
+        val request = buildString {
+            append("POST /echo HTTP/1.1\r\nHost: localhost\r\n")
+            append("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            append("0\r\n")
+            repeat(1_200) { append("X-Trailer-$it: v\r\n") }
+            append("\r\n")
+        }
+        assertEquals(431, rawRequest(request).status)
+    }
+
+    @Test
+    fun `negative chunk size is rejected as a bad request`() {
+        val request = buildString {
+            append("POST /echo HTTP/1.1\r\nHost: localhost\r\n")
+            append("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            append("-1\r\n")
+        }
+        val response = rawRequest(request)
+        assertEquals(400, response.status)
+    }
+
+    @Test
     fun `HttpURLConnection can post json and read the reply`() {
         val connection = URL("http://127.0.0.1:$port/echo").openConnection() as HttpURLConnection
         connection.requestMethod = "POST"

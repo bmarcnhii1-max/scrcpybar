@@ -40,7 +40,7 @@ public class AdbService
 {
     private readonly string _adbPath;
     private readonly ILogger<AdbService> _logger;
-    private TrackInfo? _cachedInfo;
+    private volatile TrackInfo? _cachedInfo;
     private DateTime _lastCacheTime = DateTime.MinValue;
     private readonly Dictionary<string, long> _durationCache = new();
     private DateTime _lastDurationProbe = DateTime.MinValue;
@@ -51,10 +51,14 @@ public class AdbService
     private readonly SemaphoreSlim _lock = new(1, 1);
     private readonly object _companionHttpGate = new();
     private HttpClient _companionHttp = CreateCompanionHttp();
-    private bool _companionForwarded;
+    private volatile bool _companionForwarded;
     private DateTime _companionRetryAfter = DateTime.MinValue;
 
-    /// <summary>Takes a snapshot of the companion client; never dispose the live instance.</summary>
+    // Serializes companion setup (forward creation, token refresh, app start):
+    // the poller, control commands and the setup button all drive this state.
+    private readonly SemaphoreSlim _companionGate = new(1, 1);
+
+    /// <summary>Takes a snapshot of the companion client.</summary>
     private HttpClient CompanionHttp()
     {
         lock (_companionHttpGate)
@@ -65,13 +69,31 @@ public class AdbService
 
     private void ReplaceCompanionHttp()
     {
+        HttpClient old;
         lock (_companionHttpGate)
         {
-            var old = _companionHttp;
+            old = _companionHttp;
             _companionHttp = CreateCompanionHttp(_companionToken);
-            old.Dispose();
         }
+
+        // Callers snapshot the client after the lock and may use it for up to the
+        // 8s client timeout, so disposing it at swap time broke in-flight requests
+        // with ObjectDisposedException. Retire it after a grace period instead.
+        _ = Task.Delay(TimeSpan.FromSeconds(15)).ContinueWith(_ =>
+        {
+            try { old.Dispose(); } catch { }
+        }, TaskScheduler.Default);
     }
+
+    /// <summary>Atomically publishes (or clears) the cached track. Control commands run
+    /// outside the poll lock, so plain field writes raced readers into seeing null.</summary>
+    private TrackInfo? SetCached(TrackInfo? value)
+    {
+        Interlocked.Exchange(ref _cachedInfo, value);
+        return value;
+    }
+
+    private void InvalidateCache() => Interlocked.Exchange(ref _cachedInfo, null);
 
     private static bool IsValidSerial(string serial)
     {
@@ -93,7 +115,7 @@ public class AdbService
         return true;
     }
 
-    private string _companionToken = "";
+    private volatile string _companionToken = "";
 
     private static HttpClient CreateCompanionHttp(string token = "")
     {
@@ -192,6 +214,43 @@ public class AdbService
         return "adb";
     }
 
+    /// <summary>
+    /// Starts the process, captures stdout with a hard size cap and drains stderr
+    /// (an undrained stderr pipe fills up and deadlocks adb). On timeout the process
+    /// is killed and the copy tasks are always observed before returning, so no
+    /// in-flight task keeps writing into the disposed capture buffer.
+    /// </summary>
+    private static async Task<byte[]?> CaptureAsync(Process process, int timeoutMs, int maxBytes)
+    {
+        using var cts = new CancellationTokenSource(timeoutMs);
+        using var output = new MemoryStream();
+        Task? copyTask = null;
+        Task<string>? errorTask = null;
+        try
+        {
+            process.Start();
+            copyTask = CopyLimitedAsync(process.StandardOutput.BaseStream, output, maxBytes, cts.Token);
+            errorTask = process.StandardError.ReadToEndAsync(cts.Token);
+            await process.WaitForExitAsync(cts.Token);
+            await copyTask;
+            await errorTask;
+            return output.ToArray();
+        }
+        catch (Exception)
+        {
+            try { process.Kill(true); } catch { }
+            if (copyTask != null)
+            {
+                try { await copyTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch { }
+            }
+            if (errorTask != null)
+            {
+                try { await errorTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch { }
+            }
+            throw;
+        }
+    }
+
     public async Task<string> RunAdbCommandAsync(string arguments, int timeoutMs = 4000)
     {
         using var process = new Process();
@@ -208,20 +267,12 @@ public class AdbService
 
         try
         {
-            process.Start();
-            using var cts = new CancellationTokenSource(timeoutMs);
-            var outputTask = process.StandardOutput.ReadToEndAsync(cts.Token);
-            // stderr has to be drained too: if the process writes a lot of it and nobody
-            // reads, the pipe fills up and adb deadlocks until the timeout.
-            var errorTask = process.StandardError.ReadToEndAsync(cts.Token);
-            await process.WaitForExitAsync(cts.Token);
-            await outputTask;
-            await errorTask;
-            return await outputTask;
+            // Text output is capped too (was unbounded while the binary path was not).
+            var bytes = await CaptureAsync(process, timeoutMs, 8 * 1024 * 1024);
+            return bytes == null ? string.Empty : Encoding.UTF8.GetString(bytes);
         }
         catch (OperationCanceledException)
         {
-            try { process.Kill(true); } catch { }
             _logger.LogWarning("ADB command timed out after {Timeout}ms: {Args}", timeoutMs, arguments);
             return string.Empty;
         }
@@ -255,18 +306,11 @@ public class AdbService
 
         try
         {
-            process.Start();
-            using var cts = new CancellationTokenSource(timeoutMs);
-            var outputTask = process.StandardOutput.ReadToEndAsync(cts.Token);
-            var errorTask = process.StandardError.ReadToEndAsync(cts.Token);
-            await process.WaitForExitAsync(cts.Token);
-            await outputTask;
-            await errorTask;
-            return await outputTask;
+            var bytes = await CaptureAsync(process, timeoutMs, 8 * 1024 * 1024);
+            return bytes == null ? string.Empty : Encoding.UTF8.GetString(bytes);
         }
         catch (OperationCanceledException)
         {
-            try { process.Kill(true); } catch { }
             _logger.LogWarning("ADB command timed out after {Timeout}ms: {Args}", timeoutMs, string.Join(" ", argv));
             return string.Empty;
         }
@@ -295,19 +339,10 @@ public class AdbService
         const int maxBytes = 32 * 1024 * 1024;
         try
         {
-            process.Start();
-            using var cts = new CancellationTokenSource(timeoutMs);
-            using var output = new MemoryStream();
-            var copyTask = CopyLimitedAsync(process.StandardOutput.BaseStream, output, maxBytes, cts.Token);
-            Task<string> errorTask = process.StandardError.ReadToEndAsync(cts.Token);
-            await process.WaitForExitAsync(cts.Token);
-            await copyTask;
-            await errorTask;
-            return output.ToArray();
+            return await CaptureAsync(process, timeoutMs, maxBytes);
         }
         catch (OperationCanceledException)
         {
-            try { process.Kill(true); } catch { }
             return null;
         }
         catch (Exception ex)
@@ -336,11 +371,12 @@ public class AdbService
 
     // ---------------------------------------------------------------- multi device
 
-    private string _deviceSerial = "";
-    private string _forwardedSerial = "";
-    private string _companionSetupDoneFor = "";
-    private string _companionStartedFor = "";
+    private volatile string _deviceSerial = "";
+    private volatile string _forwardedSerial = "";
+    private volatile string _companionSetupDoneFor = "";
+    private volatile string _companionStartedFor = "";
     private string? _preferredDevice;
+    private string _lastDurationKey = "";
     private DateTime _deviceCheckedAt = DateTime.MinValue;
 
     private static readonly TimeSpan DeviceReselectInterval = TimeSpan.FromSeconds(5);
@@ -351,20 +387,22 @@ public class AdbService
     /// </summary>
     private string Adb(string arguments)
     {
-        // _deviceSerial comes from device.txt / SCRCPYBAR_DEVICE or `adb devices`.
-        // Validate it before it ever lands inside an adb argument string.
-        if (string.IsNullOrEmpty(_deviceSerial))
+        // _deviceSerial comes from device.txt / SCRCPYBAR_DEVICE or `adb devices` and is
+        // swapped without this lock (phone reconnect), so snapshot it once into a local:
+        // validate and interpolate the same value.
+        string serial = _deviceSerial;
+        if (string.IsNullOrEmpty(serial))
         {
             return arguments;
         }
 
-        if (!IsValidSerial(_deviceSerial))
+        if (!IsValidSerial(serial))
         {
-            _logger.LogWarning("Ignoring invalid device serial: {Serial}", _deviceSerial);
+            _logger.LogWarning("Ignoring invalid device serial: {Serial}", serial);
             return arguments;
         }
 
-        return $"-s {_deviceSerial} {arguments}";
+        return $"-s {serial} {arguments}";
     }
 
     private async Task<List<string>> ListDeviceSerialsAsync()
@@ -455,7 +493,7 @@ public class AdbService
                 _deviceSerial = "";
                 _forwardedSerial = "";
                 _companionForwarded = false;
-                _cachedInfo = null;
+                InvalidateCache();
             }
             return false;
         }
@@ -492,7 +530,7 @@ public class AdbService
 
             _deviceSerial = chosen;
             _companionForwarded = false;
-            _cachedInfo = null;
+            InvalidateCache();
         }
 
         await EnsureCompanionInstalledAsync(_deviceSerial);
@@ -568,19 +606,30 @@ public class AdbService
     /// <summary>Manual companion install from the first-run setup window. Returns a human-readable result.</summary>
     public async Task<string> SetupCompanionNowAsync()
     {
-        if (!await ResolveDeviceAsync(force: true))
+        // Same lock as the poller: device/companion state must not be mutated
+        // concurrently by the setup button and the polling loop.
+        await _lock.WaitAsync();
+        try
         {
-            return "Телефон не найден — проверь кабель и включи «Отладку по USB»";
+            if (!await ResolveDeviceAsync(force: true))
+            {
+                return "Телефон не найден — проверь кабель и включи «Отладку по USB»";
+            }
+
+            string serial = _deviceSerial;
+            await EnsureCompanionInstalledAsync(serial);
+            _companionStartedFor = "";
+            await StartCompanionAppAsync(serial);
+
+            bool ok = await EnsureCompanionAsync();
+            return ok
+                ? "OK"
+                : "Companion не отвечает — открой приложение на телефоне и выдай «Доступ к уведомлениям»";
         }
-
-        await EnsureCompanionInstalledAsync(_deviceSerial);
-        _companionStartedFor = "";
-        await StartCompanionAppAsync(_deviceSerial);
-
-        bool ok = await EnsureCompanionAsync();
-        return ok
-            ? "OK"
-            : "Companion не отвечает — открой приложение на телефоне и выдай «Доступ к уведомлениям»";
+        finally
+        {
+            _lock.Release();
+        }
     }
 
     /// <summary>Starts the companion app so its foreground service brings up the HTTP server.</summary>
@@ -620,64 +669,84 @@ public class AdbService
 
     private async Task<bool> EnsureCompanionAsync()
     {
+        // Serialized: two concurrent setups used to issue "adb forward" twice and
+        // swap the HttpClient underneath each other.
+        await _companionGate.WaitAsync();
+        try
+        {
+            return await EnsureCompanionCoreAsync();
+        }
+        finally
+        {
+            _companionGate.Release();
+        }
+    }
+
+    private async Task<bool> ProbeCompanionHealthAsync()
+    {
+        try
+        {
+            // Short probe timeout: the shared client timeout (8s) is sized for seeks.
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            using var response = await CompanionHttp().GetAsync("/health", cts.Token);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> EnsureCompanionCoreAsync()
+    {
         if (_companionForwarded)
         {
             return true;
         }
         if (DateTime.UtcNow < _companionRetryAfter)
-
         {
             return false;
         }
+
+        string serial = _deviceSerial;
 
         // A forward that survived a phone reconnect can point at a dead socket, so drop it
         // before re-creating it instead of trusting whatever adb still has in its table.
         // The old owner has to release the local port first, otherwise binding it for the
         // other phone fails with "cannot bind listener".
-        if (_forwardedSerial != "" && _forwardedSerial != _deviceSerial)
+        if (_forwardedSerial != "" && _forwardedSerial != serial)
         {
             await RunAdbCommandAsync($"-s {_forwardedSerial} forward --remove tcp:39282", 2000);
         }
         await RunAdbCommandAsync(Adb("forward --remove tcp:39282"), 2000);
         await RunAdbCommandAsync(Adb("forward tcp:39282 tcp:38080"), 2000);
-        _forwardedSerial = _deviceSerial;
+        _forwardedSerial = serial;
 
         // The old socket may still be pooled in the HttpClient and would fail on the next
         // request, so the connection pool is replaced together with the forward.
         ReplaceCompanionHttp();
         await RefreshCompanionTokenAsync();
 
-        try
+        if (await ProbeCompanionHealthAsync())
         {
-            using var response = await CompanionHttp().GetAsync("/health");
-            if (response.IsSuccessStatusCode)
+            _companionForwarded = true;
+            _companionRetryAfter = DateTime.MinValue;
+            return true;
+        }
+
+        // The companion may simply not be running yet on this phone. Probe for it
+        // instead of sleeping a fixed 1.5s under the poll lock.
+        await StartCompanionAppAsync(serial);
+        for (int i = 0; i < 5; i++)
+        {
+            await Task.Delay(300);
+            await RefreshCompanionTokenAsync();
+            if (await ProbeCompanionHealthAsync())
             {
                 _companionForwarded = true;
                 _companionRetryAfter = DateTime.MinValue;
                 return true;
             }
-        }
-        catch
-        {
-        }
-
-        // The companion may simply not be running yet on this phone.
-        await StartCompanionAppAsync(_deviceSerial);
-        await Task.Delay(1500);
-        await RefreshCompanionTokenAsync();
-
-        try
-        {
-            using var response = await CompanionHttp().GetAsync("/health");
-            if (response.IsSuccessStatusCode)
-            {
-                _companionForwarded = true;
-                _companionRetryAfter = DateTime.MinValue;
-                return true;
-            }
-        }
-        catch
-        {
         }
 
         _companionRetryAfter = DateTime.UtcNow.AddSeconds(5);
@@ -849,29 +918,50 @@ public class AdbService
         return cached.AlbumArtPath;
     }
 
+    // Paused playback barely changes: stretch the cache to spare the phone
+    // (ADB round-trips, dumpsys fallback) and the battery.
+    private bool IsCacheFresh(TrackInfo cached)
+    {
+        long ttlMs = cached.HasTrack && !cached.IsPlaying ? 4000 : 800;
+        return (DateTime.UtcNow - _lastCacheTime).TotalMilliseconds < ttlMs;
+    }
+
     public async Task<TrackInfo> GetNowPlayingAsync(bool forceRefresh = false)
     {
-        // Paused playback barely changes: stretch the cache to spare the phone
-        // (ADB round-trips, dumpsys fallback) and the battery.
-        long ttlMs = !forceRefresh && _cachedInfo != null && _cachedInfo.HasTrack && !_cachedInfo.IsPlaying ? 4000 : 800;
-        if (!forceRefresh && _cachedInfo != null && (DateTime.UtcNow - _lastCacheTime).TotalMilliseconds < ttlMs)
+        // Snapshot once: control commands clear the cache without this lock, so
+        // re-reading the field between the null check and the return could hand
+        // out null (observed as HTTP 500s on /api/cover and /api/lyrics).
+        var cachedNow = _cachedInfo;
+        if (!forceRefresh && cachedNow != null && IsCacheFresh(cachedNow))
         {
-            return _cachedInfo;
+            return cachedNow;
         }
 
-        await _lock.WaitAsync();
+        bool acquired = await _lock.WaitAsync(TimeSpan.FromSeconds(3));
+        if (!acquired)
+        {
+            // The poller is inside a long device/companion sequence (first install
+            // can take ~90s): stale data beats a request hanging for a minute.
+            var stale = _cachedInfo;
+            if (stale != null)
+            {
+                return stale;
+            }
+            await _lock.WaitAsync();
+        }
+
         try
         {
-            ttlMs = !forceRefresh && _cachedInfo != null && _cachedInfo.HasTrack && !_cachedInfo.IsPlaying ? 4000 : 800;
-            if (!forceRefresh && _cachedInfo != null && (DateTime.UtcNow - _lastCacheTime).TotalMilliseconds < ttlMs)
+            var cachedInner = _cachedInfo;
+            if (!forceRefresh && cachedInner != null && IsCacheFresh(cachedInner))
             {
-                return _cachedInfo;
+                return cachedInner;
             }
 
             bool anyDevice = await ResolveDeviceAsync();
             if (!anyDevice)
             {
-                _cachedInfo = new TrackInfo(
+                var disconnected = new TrackInfo(
                     Connected: false,
                     HasTrack: false,
                     Title: "",
@@ -885,7 +975,7 @@ public class AdbService
                     Message: "Телефон не подключен или выключена отладка по USB"
                 );
                 _lastCacheTime = DateTime.UtcNow;
-                return _cachedInfo;
+                return SetCached(disconnected)!;
             }
 
             var companionTrack = await TryGetCompanionTrackAsync();
@@ -894,14 +984,14 @@ public class AdbService
                 var (companionVolume, companionVolumeMax) = await GetVolumeAsync();
                 string companionArtwork = ReuseCachedArtwork(companionTrack)
                     ?? await GetCompanionArtworkPathAsync(companionTrack);
-                _cachedInfo = companionTrack with
+                var published = companionTrack with
                 {
                     VolumeCurrent = companionVolume,
                     VolumeMax = companionVolumeMax,
                     AlbumArtPath = companionArtwork
                 };
                 _lastCacheTime = DateTime.UtcNow;
-                return _cachedInfo;
+                return SetCached(published)!;
             }
 
             var dumpOutput = await RunAdbCommandAsync(Adb("shell dumpsys media_session"), 3000);
@@ -923,7 +1013,7 @@ public class AdbService
 
             var (volCur, volMax) = await GetVolumeAsync();
 
-            _cachedInfo = track with
+            var fromDump = track with
             {
                 Connected = true,
                 VolumeCurrent = volCur,
@@ -933,7 +1023,7 @@ public class AdbService
                 AlbumArtPath = albumArtPath
             };
             _lastCacheTime = DateTime.UtcNow;
-            return _cachedInfo;
+            return SetCached(fromDump)!;
         }
         finally
         {
@@ -969,7 +1059,9 @@ public class AdbService
 
             if ((DateTime.UtcNow - _lastDurationProbe).TotalSeconds < 5)
             {
-                return _lastKnownDurationMs;
+                // The throttled value is per-track: handing the previous track's
+                // duration to a new one poisoned Discord timestamps and lyrics keys.
+                return _lastDurationKey == key ? _lastKnownDurationMs : 0;
             }
 
             _lastDurationProbe = DateTime.UtcNow;
@@ -983,6 +1075,7 @@ public class AdbService
                 }
                 _durationCache[key] = duration;
                 _lastKnownDurationMs = duration;
+                _lastDurationKey = key;
             }
 
             return duration;
@@ -1043,7 +1136,7 @@ public class AdbService
                 string key = $"{track.PackageName}|{track.Title}|{track.Artist}";
                 string coverDirectory = AppPaths.DataSubDir("cover-cache");
                 string coverPath = Path.Combine(coverDirectory, StableHash(key) + ".jpg");
-                if (File.Exists(coverPath))
+                if (File.Exists(coverPath) && new FileInfo(coverPath).Length > 0)
                 {
                     return coverPath;
                 }
@@ -1062,7 +1155,7 @@ public class AdbService
 
                 Directory.CreateDirectory(coverDirectory);
                 TrimCoverCache(coverDirectory, maxFiles: 200, maxBytes: 100L * 1024 * 1024);
-                await File.WriteAllBytesAsync(coverPath, bytes);
+                await WriteBytesAtomicAsync(coverPath, bytes);
                 return coverPath;
             }
             catch (Exception ex)
@@ -1083,7 +1176,7 @@ public class AdbService
             string key = $"{track.PackageName}|{track.Title}|{track.Artist}";
             string coverDirectory = AppPaths.DataSubDir("cover-cache");
             string coverPath = Path.Combine(coverDirectory, StableHash(key) + ".png");
-            if (File.Exists(coverPath))
+            if (File.Exists(coverPath) && new FileInfo(coverPath).Length > 0)
             {
                 return coverPath;
             }
@@ -1123,7 +1216,9 @@ public class AdbService
                 {
                     graphics.DrawImage(source, new Rectangle(0, 0, width, height), new Rectangle(x, y, width, height), GraphicsUnit.Pixel);
                 }
-                cover.Save(coverPath, ImageFormat.Png);
+                string tmpCover = coverPath + ".tmp-" + Guid.NewGuid().ToString("N") + ".png";
+                cover.Save(tmpCover, ImageFormat.Png);
+                File.Move(tmpCover, coverPath, overwrite: true);
                 return coverPath;
             }
             catch (Exception ex)
@@ -1375,14 +1470,20 @@ public class AdbService
     {
         try
         {
-            var files = new DirectoryInfo(directory).GetFiles().OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+            // Ascending: evict the OLDEST files first. The previous newest-first
+            // order deleted fresh covers while the byte budget was exceeded, and
+            // a file present in both sequences was subtracted twice.
+            var files = new DirectoryInfo(directory).GetFiles().OrderBy(f => f.LastWriteTimeUtc).ToList();
             long total = files.Sum(f => f.Length);
-            foreach (var file in files.Skip(maxFiles).Concat(files.Where(f => total > maxBytes)))
+            int removeByCount = Math.Max(0, files.Count - maxFiles);
+            for (int i = 0; i < files.Count && (i < removeByCount || total > maxBytes); i++)
             {
+                var file = files[i];
                 try
                 {
-                    total -= file.Length;
+                    long length = file.Length;
                     file.Delete();
+                    total -= length;
                 }
                 catch
                 {
@@ -1392,6 +1493,15 @@ public class AdbService
         catch
         {
         }
+    }
+
+    /// <summary>Writes via a temp file + atomic replace, so a crash mid-write can
+    /// never leave a truncated cache file that lookups would trust forever.</summary>
+    private static async Task WriteBytesAtomicAsync(string path, byte[] bytes)
+    {
+        string tmp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+        await File.WriteAllBytesAsync(tmp, bytes);
+        File.Move(tmp, path, overwrite: true);
     }
 
     private static string GetFriendlyAppName(string? pkg) => pkg switch
@@ -1412,37 +1522,37 @@ public class AdbService
     {
         if (await TryCompanionControlAsync("playPause"))
         {
-            _cachedInfo = null;
+            InvalidateCache();
             return;
         }
 
         await RunAdbCommandAsync(Adb("shell cmd media_session dispatch play-pause"), 2000);
         // Force refresh cache quickly
-        _cachedInfo = null;
+        InvalidateCache();
     }
 
     public async Task NextTrackAsync()
     {
         if (await TryCompanionControlAsync("next"))
         {
-            _cachedInfo = null;
+            InvalidateCache();
             return;
         }
 
         await RunAdbCommandAsync(Adb("shell cmd media_session dispatch next"), 2000);
-        _cachedInfo = null;
+        InvalidateCache();
     }
 
     public async Task PreviousTrackAsync()
     {
         if (await TryCompanionControlAsync("previous"))
         {
-            _cachedInfo = null;
+            InvalidateCache();
             return;
         }
 
         await RunAdbCommandAsync(Adb("shell cmd media_session dispatch previous"), 2000);
-        _cachedInfo = null;
+        InvalidateCache();
     }
 
     /// <summary>Toggles the player's heart rating. Returns false when unsupported.</summary>
@@ -1453,7 +1563,7 @@ public class AdbService
             return false;
         }
 
-        _cachedInfo = null;
+        InvalidateCache();
         return true;
     }
 
@@ -1470,14 +1580,14 @@ public class AdbService
             long target = Math.Clamp(current.PositionMs + (seconds * 1000L), 0, current.DurationMs);
             if (await TryCompanionControlAsync("seek", target))
             {
-                _cachedInfo = null;
+                InvalidateCache();
                 return;
             }
         }
 
         string action = seconds > 0 ? "fast-forward" : "rewind";
         await RunAdbCommandAsync(Adb($"shell cmd media_session dispatch {action}"), 2000);
-        _cachedInfo = null;
+        InvalidateCache();
     }
 
     public async Task<bool> SeekToPositionAsync(long positionMs, long durationMs)
@@ -1489,7 +1599,7 @@ public class AdbService
 
         if (await TryCompanionControlAsync("seek", Math.Clamp(positionMs, 0, durationMs)))
         {
-            _cachedInfo = null;
+            InvalidateCache();
             return true;
         }
 
@@ -1506,7 +1616,7 @@ public class AdbService
         int x = left + (int)Math.Round((right - left) * fraction);
         int y = top + ((bottom - top) / 2);
         await RunAdbCommandAsync(Adb($"shell input tap {x} {y}"), 2000);
-        _cachedInfo = null;
+        InvalidateCache();
         return true;
     }
 
@@ -1545,7 +1655,7 @@ public class AdbService
             // 2. Hardware key fallback: KEYCODE_VOLUME_UP (24)
             await RunAdbCommandAsync(Adb("shell input keyevent 24"), 2500);
         }
-        _cachedInfo = null;
+        InvalidateCache();
     }
 
     public async Task VolumeDownAsync()
@@ -1557,7 +1667,7 @@ public class AdbService
             // 2. Hardware key fallback: KEYCODE_VOLUME_DOWN (25)
             await RunAdbCommandAsync(Adb("shell input keyevent 25"), 2500);
         }
-        _cachedInfo = null;
+        InvalidateCache();
     }
 
     public async Task SetVolumeAsync(int volume)
@@ -1568,7 +1678,7 @@ public class AdbService
         {
             await RunAdbCommandAsync(Adb($"shell cmd media_session volume --stream 3 --set {volume}"), 2500);
         }
-        _cachedInfo = null;
+        InvalidateCache();
     }
 }
 

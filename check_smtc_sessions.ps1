@@ -1,6 +1,10 @@
 $OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+if ($PSVersionTable.PSEdition -ne 'Desktop') {
+    throw "This script needs Windows PowerShell 5.1 (powershell.exe) - System.Runtime.WindowsRuntime does not exist in PowerShell 7"
+}
+
 [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media,ContentType=WindowsRuntime] | Out-Null
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 

@@ -36,6 +36,8 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class MiniHttpServer(
     private val port: Int,
+    /** Hard cap for one request/response cycle; a blocked socket has no other deadline. */
+    private val requestDeadlineMs: Long = REQUEST_DEADLINE_MS,
     private val dispatcher: (HttpRequest) -> HttpResponse
 ) {
 
@@ -134,8 +136,15 @@ class MiniHttpServer(
                 continue
             }
             activeSockets.add(client)
+            val poolSnapshot = pool
+            if (poolSnapshot == null) {
+                // stop() ran between accept() and dispatch: never leak the client socket.
+                activeSockets.remove(client)
+                runCatching { client.close() }
+                continue
+            }
             try {
-                pool?.execute { serve(client) }
+                poolSnapshot.execute { serve(client) }
             } catch (e: RejectedExecutionException) {
                 activeSockets.remove(client)
                 runCatching { writeAndClose(client, HttpResponse.text(503, "server busy")) }
@@ -155,19 +164,31 @@ class MiniHttpServer(
             val remote = socket.inetAddress?.hostAddress ?: "?"
 
             while (running && !socket.isClosed) {
-                val request = readRequest(input, output, remote)
-                val keepAlive = shouldKeepAlive(request) && running
+                // Blocking sockets have no total deadline: a client that drips bytes
+                // (slowloris) or never reads its response would pin a worker forever.
+                // Closing the socket from the watchdog unblocks both reads and writes.
+                val watchdog = deadlineTimer.schedule(
+                    Runnable { runCatching { socket.close() } },
+                    requestDeadlineMs,
+                    TimeUnit.MILLISECONDS
+                )
+                try {
+                    val request = readRequest(input, output, remote)
+                    val keepAlive = shouldKeepAlive(request) && running
 
-                val response = try {
-                    dispatcher(request)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "dispatcher failed for ${request.method} ${request.path}", t)
-                    errorBody(500, "internal error")
+                    val response = try {
+                        dispatcher(request)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "dispatcher failed for ${request.method} ${request.path}", t)
+                        errorBody(500, "internal error")
+                    }
+
+                    writeResponse(output, response, keepAlive, headOnly = request.method == "HEAD")
+                    output.flush()
+                    if (!keepAlive) return
+                } finally {
+                    watchdog.cancel(false)
                 }
-
-                writeResponse(output, response, keepAlive, headOnly = request.method == "HEAD")
-                output.flush()
-                if (!keepAlive) return
             }
         } catch (_: SocketTimeoutException) {
             // idle keep-alive connection, nothing to report
@@ -343,20 +364,27 @@ class MiniHttpServer(
         val body = ByteArrayOutputStream()
         while (true) {
             val sizeLine = readAsciiLine(input) ?: throw EOFException("connection closed in chunk")
+            // Long, not Int: Integer.parseInt accepts a sign ("-1") and Int addition wraps,
+            // which used to reach ByteArray(size) as a negative or huge allocation.
             val sizeText = sizeLine.substringBefore(';').trim()
-            val size = sizeText.toIntOrNull(16) ?: throw HttpProtocolException(400, "invalid chunk size")
-            if (size == 0) {
-                // consume trailers up to the terminating empty line, bounded
-                var lines = 0
-                while (lines < 100) {
+            val size = sizeText.toLongOrNull(16) ?: throw HttpProtocolException(400, "invalid chunk size")
+            if (size < 0) throw HttpProtocolException(400, "invalid chunk size")
+            if (size == 0L) {
+                // Trailers end with an empty line. Read to that line (not a line count):
+                // leftover trailer bytes would be parsed as the next request.
+                var trailerBytes = 0
+                while (true) {
                     val trailer = readAsciiLine(input) ?: break
                     if (trailer.isEmpty()) break
-                    lines++
+                    trailerBytes += trailer.length + 2
+                    if (trailerBytes > MAX_HEADER_BYTES) throw HttpProtocolException(431, "trailers too large")
                 }
                 return body.toByteArray()
             }
-            if (body.size() + size > MAX_BODY_BYTES) throw HttpProtocolException(413, "request body too large")
-            body.write(readFully(input, size))
+            if (size > MAX_BODY_BYTES || body.size().toLong() + size > MAX_BODY_BYTES) {
+                throw HttpProtocolException(413, "request body too large")
+            }
+            body.write(readFully(input, size.toInt()))
             val crlf = readAsciiLine(input) ?: throw EOFException("connection closed after chunk")
             if (crlf.isNotEmpty()) throw HttpProtocolException(400, "malformed chunk terminator")
         }
@@ -434,6 +462,12 @@ class MiniHttpServer(
         private const val MAX_BODY_BYTES = 1024 * 1024
         private const val SOCKET_TIMEOUT_MS = 30_000
         private const val WRITE_TIMEOUT_MS = 5_000
+        private const val REQUEST_DEADLINE_MS = 30_000L
+
+        /** Shared watchdog: one daemon thread closes sockets that overrun their deadline. */
+        private val deadlineTimer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "scrcpybar-http-deadline").apply { isDaemon = true }
+        }
 
         private val SUPPORTED_METHODS = setOf("GET", "POST", "HEAD", "OPTIONS")
         private val counter = AtomicInteger(0)

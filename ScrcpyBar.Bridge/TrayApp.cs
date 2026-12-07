@@ -41,6 +41,20 @@ public sealed class TrayApp : ApplicationContext
         var openItem = new ToolStripMenuItem("Открыть пульт");
         var setupItem = new ToolStripMenuItem("Первоначальная настройка…");
         var autoRunItem = new ToolStripMenuItem("Запускать при входе в Windows") { Checked = IsAutoRunOn() };
+        DiscordRpcService? discord = null;
+        try
+        {
+            discord = (DiscordRpcService?)_app.Services.GetService(typeof(DiscordRpcService));
+        }
+        catch
+        {
+        }
+
+        var discordItem = new ToolStripMenuItem("Discord Rich Presence")
+        {
+            Checked = discord?.Enabled ?? false,
+            Enabled = discord?.Configured ?? false
+        };
         var exitItem = new ToolStripMenuItem("Выход");
 
         openItem.Click += (_, _) => OpenDashboard();
@@ -51,6 +65,28 @@ public sealed class TrayApp : ApplicationContext
             var on = !autoRunItem.Checked;
             SetAutoRun(on);
             autoRunItem.Checked = on;
+        };
+        discordItem.Click += (_, _) =>
+        {
+            if (discord == null || !discord.Configured)
+            {
+                return;
+            }
+
+            // Toggle from the service state, not the checkbox: POST /api/discord changes
+            // Enabled without touching this menu item, so the stale checkmark made the
+            // first tray click a silent no-op.
+            discord.SetEnabled(!discord.Enabled);
+            discordItem.Checked = discord.Enabled;
+        };
+        // Re-sync before showing: the dashboard/API can toggle Discord without us.
+        discordItem.DropDownOpening += (_, _) =>
+        {
+            if (discord != null)
+            {
+                discordItem.Checked = discord.Enabled;
+                discordItem.Enabled = discord.Configured;
+            }
         };
         exitItem.Click += (_, _) =>
         {
@@ -64,6 +100,7 @@ public sealed class TrayApp : ApplicationContext
         menu.Items.Add(openItem);
         menu.Items.Add(setupItem);
         menu.Items.Add(autoRunItem);
+        menu.Items.Add(discordItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(exitItem);
         _tray.ContextMenuStrip = menu;

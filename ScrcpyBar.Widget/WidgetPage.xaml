@@ -10,8 +10,8 @@
     <Page.Resources>
         <!-- Buttons must not fall back to the system accent color on hover/press: inside
              Game Bar that accent can be any color and look out of place. -->
-        <SolidColorBrush x:Key="SubtleHover">22FFFFFF</SolidColorBrush>
-        <SolidColorBrush x:Key="SubtlePressed">2EFFFFFF</SolidColorBrush>
+        <SolidColorBrush x:Key="SubtleHover">#22FFFFFF</SolidColorBrush>
+        <SolidColorBrush x:Key="SubtlePressed">#2EFFFFFF</SolidColorBrush>
 
         <ControlTemplate x:Key="SubtleButtonTemplate" TargetType="Button">
             <Grid x:Name="Root" CornerRadius="{TemplateBinding CornerRadius}"
@@ -98,7 +98,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="Root"
                                                             Storyboard.TargetProperty="(Grid.Background).(SolidColorBrush.Color)"
-                                                            To="#10FFFFFF" Duration="0"/>
+                                                            To="#107C41" Duration="0"/>
                                             <DoubleAnimation Storyboard.TargetName="Root"
                                                              Storyboard.TargetProperty="Opacity"
                                                              To="1.0" Duration="0"/>
@@ -218,7 +218,11 @@
             <TextBlock x:Name="LyricsStatus" Text="Слова песни" FontSize="9" FontWeight="SemiBold"
                        Foreground="#6B7280" CharacterSpacing="60" Margin="0,0,0,6"/>
 
-            <StackPanel Grid.Row="1" VerticalAlignment="Center" Spacing="4">
+            <Grid Grid.Row="1">
+            <ScrollViewer x:Name="PlainLyricsViewer" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <TextBlock x:Name="PlainLyricsText" Text="" FontSize="13" Foreground="#D1D5DB" TextWrapping="Wrap"/>
+            </ScrollViewer>
+            <StackPanel x:Name="KaraokeLines" VerticalAlignment="Center" Spacing="4">
                 <TextBlock x:Name="LyricPrev" Text="" FontSize="12" Foreground="#4B5563"
                            TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
                            HorizontalAlignment="Center" TextAlignment="Center" Opacity="0.6"
@@ -256,6 +260,7 @@
                     </TextBlock.RenderTransform>
                 </TextBlock>
             </StackPanel>
+            </Grid>
         </Grid>
 
         <Grid x:Name="ProgressPanel" Grid.Row="2" Margin="0,0,0,6" Visibility="Collapsed">
@@ -308,7 +313,7 @@
                         Click="VolUp_Click"/>
             </StackPanel>
 
-            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="10">
+            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="6">
                 <Button x:Name="PrevButton" Width="36" Height="36" Padding="0" CornerRadius="18"
                         Style="{StaticResource Subtle}"
                         Background="#15FFFFFF" BorderThickness="0"

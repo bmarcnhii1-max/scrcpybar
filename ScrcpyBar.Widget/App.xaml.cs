@@ -20,6 +20,14 @@ namespace ScrcpyBar.Widget
                 try
                 {
                     string path = System.IO.Path.Combine(Windows.Storage.ApplicationData.Current.LocalFolder.Path, "crash.txt");
+                    var crashInfo = new System.IO.FileInfo(path);
+                    if (crashInfo.Exists && crashInfo.Length > 1_000_000)
+                    {
+                        // Cap like widget.log: a recurring exception must not fill the profile.
+                        string oldPath = path + ".old";
+                        if (System.IO.File.Exists(oldPath)) { System.IO.File.Delete(oldPath); }
+                        System.IO.File.Move(path, oldPath);
+                    }
                     System.IO.File.AppendAllText(
                         path,
                         $"{DateTime.Now:O}\n{e.Message}\n{e.Exception}\n{e.Exception?.StackTrace}\n---\n",
@@ -40,14 +48,16 @@ namespace ScrcpyBar.Widget
                 Window.Current.Content = rootFrame;
             }
 
-            if (e.PreviousExecutionState == ApplicationExecutionState.Terminated)
-            {
-                (rootFrame.Content as WidgetPage)?.RestoreLyrics();
-            }
-
             if (rootFrame.Content == null)
             {
                 rootFrame.Navigate(typeof(WidgetPage), null);
+            }
+
+            // After Navigate: restoring before it hit a null Content and never ran.
+            // The Game Bar activation path (OnActivated) restores the same way.
+            if (e.PreviousExecutionState == ApplicationExecutionState.Terminated)
+            {
+                (rootFrame.Content as WidgetPage)?.RestoreLyrics();
             }
             Window.Current.Activate();
         }
@@ -74,6 +84,7 @@ namespace ScrcpyBar.Widget
                 }
 
                 rootFrame.Navigate(typeof(WidgetPage), widgetArgs);
+                (rootFrame.Content as WidgetPage)?.RestoreLyrics();
             }
 
             // Activation always needs a visible window: without Activate() a

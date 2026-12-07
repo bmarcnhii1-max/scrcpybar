@@ -257,23 +257,38 @@ public sealed class SetupForm : Form
             SetupResources.Extract("widget.msix", SetupResources.WidgetMsixPath);
             SetupResources.Extract("widget.cer", SetupResources.WidgetCerPath);
 
-            string scriptPath = Path.Combine(AppPaths.DataSubDir("setup"), "install-widget.ps1");
+            // Hash the payloads just extracted from the embedded resources; the elevated
+            // script verifies them before installing. The script itself is passed as
+            // -EncodedCommand, never as a file in the user-writable setup dir: a same-user
+            // process could otherwise swap install-widget.ps1 between the write above and
+            // the UAC prompt (TOCTOU privilege escalation).
+            static string Sha256Hex(string path)
+            {
+                using var sha = System.Security.Cryptography.SHA256.Create();
+                using var stream = File.OpenRead(path);
+                return Convert.ToHexString(sha.ComputeHash(stream));
+            }
+            string msixHash = Sha256Hex(SetupResources.WidgetMsixPath);
+            string cerHash = Sha256Hex(SetupResources.WidgetCerPath);
+
             // Quote for single-quoted PowerShell strings (' doubled) so $() cannot inject.
             static string PsQuote(string path) => "'" + path.Replace("'", "''") + "'";
             string script =
                 "$ErrorActionPreference = 'Stop'\n" +
+                $"if ((Get-FileHash -Algorithm SHA256 {PsQuote(SetupResources.WidgetCerPath)}).Hash -ne '{cerHash}') {{ exit 2 }}\n" +
                 $"certutil.exe -addstore -f TrustedPeople {PsQuote(SetupResources.WidgetCerPath)}\n" +
                 "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n" +
+                $"if ((Get-FileHash -Algorithm SHA256 {PsQuote(SetupResources.WidgetMsixPath)}).Hash -ne '{msixHash}') {{ exit 3 }}\n" +
                 $"Add-AppxPackage -Path {PsQuote(SetupResources.WidgetMsixPath)}\n" +
                 "if (-not (Get-AppxPackage -Name ScrcpyBar.Widget -ErrorAction SilentlyContinue)) { exit 1 }\n" +
                 $"CheckNetIsolation.exe LoopbackExempt -a \"-n={SetupResources.WidgetFamilyName}\"\n" +
                 "exit 0\n";
-            File.WriteAllText(scriptPath, script);
+            string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
 
             var psi = new ProcessStartInfo
             {
                 FileName = "powershell.exe",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}",
                 Verb = "runas",
                 UseShellExecute = true
             };
@@ -285,7 +300,17 @@ public sealed class SetupForm : Form
             }
 
             // Never wait forever: an unattended UAC prompt would otherwise hang the form.
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));
+            // On timeout, stop the elevated installer instead of leaving it running
+            // (and letting a second click start a concurrent install).
+            try
+            {
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(5));
+            }
+            catch (TimeoutException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                throw new InvalidOperationException("установщик не завершился за 5 минут и был остановлен");
+            }
             if (process.ExitCode != 0)
             {
                 throw new InvalidOperationException($"установщик вышел с кодом {process.ExitCode}");
@@ -309,7 +334,10 @@ public sealed class SetupForm : Form
         }
         finally
         {
-            _btnWidget.Enabled = true;
+            // RefreshState disables the button when this exe has no embedded payload;
+            // unconditionally enabling it here contradicted that state.
+            RefreshState();
+            _btnWidget.Enabled = SetupResources.HasPayload("widget.msix") && SetupResources.HasPayload("widget.cer");
         }
     }
 
@@ -343,7 +371,9 @@ public sealed class SetupForm : Form
         }
         finally
         {
-            _btnCompanion.Enabled = true;
+            RefreshState();
+            _btnCompanion.Enabled = SetupResources.HasPayload("companion.apk") ||
+                File.Exists(Path.Combine(AppPaths.DataDir, "companion.apk"));
         }
     }
 }

@@ -116,6 +116,43 @@ namespace ScrcpyBar.Bridge
             }
         }
 
+        /// <summary>
+        /// Hosts allowed to address the bridge: loopback names, IP literals (incl. LAN
+        /// addresses used by the phone dashboard) and this machine's own names. A public
+        /// hostname (DNS rebinding: evil.example rebound to 127.0.0.1) is rejected.
+        /// </summary>
+        private static bool IsAllowedBridgeHost(string? hostName)
+        {
+            if (string.IsNullOrWhiteSpace(hostName))
+            {
+                return false;
+            }
+
+            if (string.Equals(hostName, "localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (System.Net.IPAddress.TryParse(hostName, out _))
+            {
+                return true;
+            }
+
+            if (string.Equals(hostName, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            try
+            {
+                return string.Equals(hostName, System.Net.Dns.GetHostName(), StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool TokenMatches(string expected, string? provided)
         {
             if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(provided))
@@ -144,6 +181,8 @@ namespace ScrcpyBar.Bridge
 
 builder.Services.AddSingleton<AdbService>();
 builder.Services.AddSingleton<LyricsService>();
+builder.Services.AddSingleton<DiscordRpcService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DiscordRpcService>());
 builder.Services.AddHostedService<SmtcSyncService>();
 builder.Services.AddHostedService<LyricsWarmupService>();
 
@@ -152,20 +191,65 @@ builder.Services.AddHostedService<LyricsWarmupService>();
             // the user visits drive the phone through the user's browser.
             var app = builder.Build();
 
+            // Cross-site browser guard (loopback AND lan mode). The loopback API carries
+            // no token, and "no CORS" only stops pages from READING responses - a no-cors
+            // POST or an auto-submitted form still drives the phone. Native clients
+            // (Game Bar widget, tray ping) send neither Origin nor Sec-Fetch-Site.
+            app.Use(async (context, next) =>
+            {
+                var request = context.Request;
+                string requestPath = request.Path.Value ?? "";
+                string? hostName = request.Host.Host;
+
+                if (!IsAllowedBridgeHost(hostName))
+                {
+                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await context.Response.WriteAsJsonAsync(new { ok = false, error = "unrecognized host" });
+                    return;
+                }
+
+                if (requestPath.StartsWith("/api", StringComparison.Ordinal))
+                {
+                    string origin = request.Headers["Origin"].ToString();
+                    if (!string.IsNullOrEmpty(origin) &&
+                        Uri.TryCreate(origin, UriKind.Absolute, out var originUri) &&
+                        !string.Equals(originUri.Host, hostName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        await context.Response.WriteAsJsonAsync(new { ok = false, error = "cross-origin request rejected" });
+                        return;
+                    }
+
+                    string secFetchSite = request.Headers["Sec-Fetch-Site"].ToString();
+                    if (string.Equals(secFetchSite, "cross-site", StringComparison.OrdinalIgnoreCase))
+                    {
+                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        await context.Response.WriteAsJsonAsync(new { ok = false, error = "cross-site request rejected" });
+                        return;
+                    }
+                }
+
+                await next();
+            });
+
             string lanToken = lanMode ? LoadOrCreateLanToken() : "";
 
             if (lanMode)
             {
                 app.Logger.LogInformation("LAN mode: dashboard available at:");
                 app.Logger.LogInformation("  http://127.0.0.1:39281  (this PC)");
-                app.Logger.LogInformation("  LAN token (phone/tablet needs it): {Token}", string.IsNullOrEmpty(lanToken) ? "(disabled - set SCRCPYBAR_LAN_TOKEN)" : lanToken);
+                // Never log the full token or token-bearing URLs: bridge.log is the file
+                // users paste into bug reports.
+                app.Logger.LogInformation("  LAN token: {TokenHint} (full value in {TokenPath})",
+                    string.IsNullOrEmpty(lanToken) ? "(disabled - set SCRCPYBAR_LAN_TOKEN)" : lanToken[..Math.Min(6, lanToken.Length)] + "\u2026",
+                    Path.Combine(AppPaths.EnsureDataDir(), "lan.token"));
                 try
                 {
                     foreach (var ip in System.Net.Dns.GetHostEntry(System.Net.Dns.GetHostName()).AddressList)
                     {
                         if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
                         {
-                            app.Logger.LogInformation("  http://" + ip + ":39281/?token=" + lanToken);
+                            app.Logger.LogInformation("  http://" + ip + ":39281/ (append ?token=... from lan.token)");
                         }
                     }
                 }
@@ -185,9 +269,15 @@ if (lanMode)
     {
         string path = context.Request.Path.Value ?? "";
         bool isDashboardShell = path == "/";
+        // Read-only subresources the browser loads without a custom header (cover img,
+        // PWA manifest/icons) must not 401 or the LAN dashboard loses its artwork.
+        // Everything state-changing still requires the token.
+        bool isPublicRead = context.Request.Method == "GET" &&
+            (path == "/manifest.webmanifest" || path == "/icon-192.png" || path == "/icon-512.png" || path == "/api/cover");
         var remote = context.Connection.RemoteIpAddress;
-        bool isLoopback = remote == null || System.Net.IPAddress.IsLoopback(remote);
-        if (isLoopback || isDashboardShell)
+        // Fail closed: a null remote address (future transports) is NOT loopback.
+        bool isLoopback = remote != null && System.Net.IPAddress.IsLoopback(remote);
+        if (isLoopback || isDashboardShell || isPublicRead)
         {
             await next();
             return;
@@ -359,8 +449,23 @@ app.MapGet("/api/lyrics", async (AdbService adb, LyricsService lyrics, bool? ref
     TrackInfo track;
     if (!string.IsNullOrWhiteSpace(title))
     {
-        track = await adb.GetNowPlayingAsync();
-        track = track with { Title = title, Artist = artist ?? track.Artist, DurationMs = durationMs ?? track.DurationMs };
+        // Title-scoped lookup is independent of the phone: build the track from the
+        // supplied fields. Copying them onto the cached (possibly disconnected or
+        // previous) track made this answer "no track" and could reuse its artist.
+        track = new TrackInfo(
+            Connected: false,
+            HasTrack: true,
+            Title: title,
+            Artist: artist ?? "",
+            Album: "",
+            IsPlaying: false,
+            PackageName: "",
+            AppName: "",
+            VolumeCurrent: 0,
+            VolumeMax: 15)
+        {
+            DurationMs = durationMs ?? 0
+        };
     }
     else
     {
@@ -423,6 +528,25 @@ app.MapPost("/api/volume", async (int? level, AdbService adb, HttpContext ctx) =
     }
     var track = await adb.GetNowPlayingAsync(forceRefresh: true);
     return Results.Ok(track);
+});
+
+app.MapGet("/api/discord", (DiscordRpcService discord) => Results.Ok(new
+{
+    configured = discord.Configured,
+    enabled = discord.Enabled,
+    connected = discord.Connected,
+    clientId = discord.ClientId
+}));
+
+app.MapPost("/api/discord", (bool? enabled, DiscordRpcService discord) =>
+{
+    if (!discord.Configured)
+    {
+        return Results.BadRequest(new { ok = false, error = "Discord client ID is not configured" });
+    }
+
+    discord.SetEnabled(enabled ?? !discord.Enabled);
+    return Results.Ok(new { ok = true, enabled = discord.Enabled });
 });
 
 // HTML Web Dashboard
@@ -705,8 +829,9 @@ async function updateTrack() {
     } catch (e) {
         $('statusDot').className = 'dot';
         $('statusText').innerText = 'офлайн';
-        if (e && e.status === 401) {
-            const t = prompt('LAN mode: введи токен моста (из %LOCALAPPDATA%\\ScrcpyBar\\lan.token или бридж-лога):');
+        if (e && e.status === 401 && !window.__tokenPrompted) {
+            window.__tokenPrompted = true;
+            const t = prompt('LAN mode: введи токен моста (из %LOCALAPPDATA%\\ScrcpyBar\\lan.token):');
             if (t) { try { localStorage.setItem('scrcpybarToken', t); location.reload(); } catch (err) {} }
         }
     }

@@ -108,6 +108,19 @@ self-contained exe, внутри него .NET 8, виджет, companion и в�
 | **Перемотка мышью** | Тяни полосу прогресса прямо в виджете. |
 | **Управление** | Кнопки ⏮ ⏯ ⏭, громкость, пауза — всё из превью. |
 | **Один телефон** | Выбор устройства закрепляется в `device.txt` или через `SCRCPYBAR_DEVICE`. |
+| **Discord Rich Presence** | Текущий трек виден в Discord-статусе («▶ исполнитель», название, прогресс). Работает из коробки при запущенном Discord Desktop. |
+
+---
+
+## Discord Rich Presence
+
+1. Client ID приложения ScrcpyBar (`1578780835404841000`) уже вшит по умолчанию — ничего задавать не нужно.
+2. Просто запусти Bridge при открытом Discord Desktop — статус подхватится сам.
+3. Свой ID (порядок приоритета): переменная окружения `SCRCPYBAR_DISCORD_CLIENT_ID`, `appsettings.json` → `"Discord": { "ClientId": "<id>" }`, `%LOCALAPPDATA%\ScrcpyBar\discord.json` → `{ "enabled": true, "clientId": "<id>" }`.
+4. Тумблер: трей → **Discord Rich Presence**, или `POST /api/discord?enabled=false`; статус: `GET /api/discord`. Полное отключение: `SCRCPYBAR_DISCORD_ENABLED=0`.
+
+> Rich Presence работает через локальный Discord IPC (`\\.\pipe\discord-ipc-*`):
+> нужен запущенный Discord Desktop, веб-версия не подойдёт.
 
 ---
 
