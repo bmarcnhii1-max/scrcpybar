@@ -34,3 +34,4 @@ build/
 
 .superpowers/
 target/
+rust/app-cases/replay-report.md
