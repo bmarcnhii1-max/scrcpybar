@@ -1,0 +1,23 @@
+[package]
+name = "scrcpybar-frontdoor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "=0.8.9"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio-util = "0.7"
+scrcpybar-lyrics = { path = "../lyrics" }
+scrcpybar-discord = { path = "../discord" }
+scrcpybar-smtc = { path = "../smtc" }
+scrcpybar-adb = { path = "../adb" }
+tray-icon = "0.28"
+winit = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }
+sha2 = "0.10"
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Security_Cryptography"] }

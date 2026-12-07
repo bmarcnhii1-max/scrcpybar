@@ -1,0 +1,12 @@
+[request]
+method = "GET"
+path = "/api/cover"
+body = ""
+
+[response]
+status = 200
+binary = true
+optional_headers = []
+
+[response.headers]
+content-type = "image/jpeg"
