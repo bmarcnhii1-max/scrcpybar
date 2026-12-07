@@ -1,0 +1,12 @@
+[package]
+name = "scrcpybar-discord"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+interprocess = { version = "2", features = ["tokio"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+serde_json = { version = "1", features = ["preserve_order"] }
+tracing = "0.1"
+scrcpybar-parsers = { path = "../parsers" }

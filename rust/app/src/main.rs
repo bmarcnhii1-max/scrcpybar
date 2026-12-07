@@ -22,6 +22,93 @@ struct AppState {
     upstream: String,
     client: reqwest::Client,
     lyrics: scrcpybar_lyrics::LyricsService,
+    discord: Arc<scrcpybar_discord::DiscordService>,
+}
+
+#[derive(serde::Deserialize)]
+struct DiscordPostQuery {
+    enabled: Option<bool>,
+}
+
+async fn discord_get(State(state): State<Arc<AppState>>) -> Response {
+    axum::Json(serde_json::json!({
+        "configured": state.discord.configured(),
+        "enabled": state.discord.enabled(),
+        "connected": state.discord.connected(),
+        "clientId": state.discord.client_id(),
+    }))
+    .into_response()
+}
+
+async fn discord_post(State(state): State<Arc<AppState>>, Query(q): Query<DiscordPostQuery>) -> Response {
+    if !state.discord.configured() {
+        return json_error(StatusCode::BAD_REQUEST, "Discord client ID is not configured");
+    }
+    let next = q.enabled.unwrap_or(!state.discord.enabled());
+    state.discord.set_enabled(next);
+    axum::Json(serde_json::json!({"ok": true, "enabled": state.discord.enabled()})).into_response()
+}
+
+async fn presence_pump(state: Arc<AppState>, tx: tokio::sync::watch::Sender<Option<scrcpybar_discord::PresenceTrack>>) {
+    loop {
+        let track = fetch_presence_track(&state).await;
+        let _ = tx.send(Some(track));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+async fn fetch_presence_track(state: &AppState) -> scrcpybar_discord::PresenceTrack {
+    use scrcpybar_discord::PresenceTrack;
+    let url = format!("{}/api/track", state.upstream.trim_end_matches('/'));
+    let value: Option<serde_json::Value> = async {
+        let resp = state.client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+    .await;
+    match value {
+        Some(v) => PresenceTrack {
+            connected: v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false),
+            has_track: v.get("hasTrack").and_then(|x| x.as_bool()).unwrap_or(false),
+            title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            artist: v.get("artist").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            album: v.get("album").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            is_playing: v.get("isPlaying").and_then(|x| x.as_bool()).unwrap_or(false),
+            app_name: v.get("appName").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            duration_ms: v.get("durationMs").and_then(|x| x.as_i64()).unwrap_or(0),
+            position_ms: v.get("positionMs").and_then(|x| x.as_i64()).unwrap_or(0),
+        },
+        None => PresenceTrack::default(),
+    }
+}
+
+fn read_appsettings() -> (Option<String>, Option<bool>) {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("appsettings.json"));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("appsettings.json"));
+    for p in candidates {
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                let id = v
+                    .get("Discord")
+                    .and_then(|d| d.get("ClientId"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+                let en = v
+                    .get("Discord")
+                    .and_then(|d| d.get("Enabled"))
+                    .and_then(|x| x.as_bool());
+                return (id, en);
+            }
+        }
+    }
+    (None, None)
 }
 
 #[derive(serde::Deserialize)]
@@ -286,13 +373,30 @@ async fn main() {
                 .map(|a| std::path::PathBuf::from(a).join("ScrcpyBar"))
                 .unwrap_or_else(|_| std::env::temp_dir().join("ScrcpyBar"))
         });
-    let lyrics = scrcpybar_lyrics::LyricsService::new(data_dir, Vec::new());
-    let state = Arc::new(AppState { upstream: upstream.clone(), client, lyrics });
+    let lyrics = scrcpybar_lyrics::LyricsService::new(data_dir.clone(), Vec::new());
+    let (cfg_id, cfg_enabled) = read_appsettings();
+    let discord = Arc::new(scrcpybar_discord::DiscordService::new(
+        scrcpybar_discord::resolve_client_id(cfg_id.as_deref(), &data_dir),
+        scrcpybar_discord::resolve_enabled(cfg_enabled, &data_dir),
+        data_dir,
+    ));
+    let state = Arc::new(AppState { upstream: upstream.clone(), client, lyrics, discord });
     tokio::spawn(warmup_loop(state.clone()));
+    let (track_tx, track_rx) = tokio::sync::watch::channel(None);
+    tokio::spawn(presence_pump(state.clone(), track_tx));
+    if state.discord.configured() {
+        let discord = state.discord.clone();
+        tokio::spawn(async move {
+            discord
+                .run(track_rx, tokio_util::sync::CancellationToken::new())
+                .await;
+        });
+    }
 
     let app = Router::new()
         .route("/__frontdoor_health", get(|| async { "front-door" }))
         .route("/api/lyrics", get(lyrics_handler))
+        .route("/api/discord", get(discord_get).post(discord_post))
         .fallback(proxy)
         .layer(from_fn_with_state(state.clone(), guard))
         .with_state(state);

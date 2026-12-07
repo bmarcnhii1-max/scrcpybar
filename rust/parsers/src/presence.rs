@@ -6,12 +6,29 @@ pub struct PresenceTrack {
     pub artist: String,
     pub album: String,
     pub is_playing: bool,
+    pub app_name: String,
     pub duration_ms: i64,
     pub position_ms: i64,
 }
 
 /// Discord resend-cache key. Bool interpolates C#-style: "True"/"False".
 /// Buckets: duration 15s, position 5s (seek/track change forces resend).
+impl Default for PresenceTrack {
+    fn default() -> Self {
+        PresenceTrack {
+            connected: false,
+            has_track: false,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            is_playing: false,
+            app_name: String::new(),
+            duration_ms: 0,
+            position_ms: 0,
+        }
+    }
+}
+
 pub fn presence_key(track: &PresenceTrack) -> String {
     if !track.connected || !track.has_track {
         return "idle".to_string();
