@@ -1,0 +1,15 @@
+[package]
+name = "scrcpybar-adb"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["png"] }
+scrcpybar-parsers = { path = "../parsers" }
+tracing = "0.1"
