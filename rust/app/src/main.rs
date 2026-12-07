@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use axum::{
     body::{Body, Bytes},
-    extract::{Request, State},
+    extract::{Query, Request, State},
     http::{header::HeaderName, HeaderMap, StatusCode},
     middleware::{from_fn_with_state, Next},
     response::Response,
@@ -21,6 +21,125 @@ use axum::{
 struct AppState {
     upstream: String,
     client: reqwest::Client,
+    lyrics: scrcpybar_lyrics::LyricsService,
+}
+
+#[derive(serde::Deserialize)]
+struct LyricsQuery {
+    #[allow(dead_code)]
+    t: Option<String>,
+    refresh: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
+    #[serde(rename = "durationMs")]
+    duration_ms: Option<i64>,
+    lang: Option<String>,
+}
+
+async fn lyrics_handler(State(state): State<Arc<AppState>>, Query(q): Query<LyricsQuery>) -> Response {
+    let (title, artist, duration_ms) = if let Some(t) = &q.title {
+        if !t.trim().is_empty() {
+            (t.clone(), q.artist.clone().unwrap_or_default(), q.duration_ms.unwrap_or(0))
+        } else {
+            match fetch_upstream_track(&state).await {
+                Some(v) => v,
+                None => return lyrics_no_track(),
+            }
+        }
+    } else {
+        match fetch_upstream_track(&state).await {
+            Some(v) => v,
+            None => return lyrics_no_track(),
+        }
+    };
+
+    let force = q.refresh.as_deref() == Some("true");
+    match state
+        .lyrics
+        .get(&title, &artist, duration_ms, force, q.lang.as_deref(), &tokio_util::sync::CancellationToken::new())
+        .await
+    {
+        Ok(result) => {
+            let lines_text = result
+                .lines
+                .iter()
+                .map(|l| format!("{}\t{}", l.time_ms, l.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body = serde_json::json!({
+                "ok": result.found,
+                "instrumental": result.instrumental,
+                "synced": !result.lines.is_empty(),
+                "plain": result.plain,
+                "source": result.source,
+                "version": result.version,
+                "linesText": lines_text,
+                "lines": result.lines.iter().map(|l| serde_json::json!({
+                    "timeMs": l.time_ms,
+                    "text": l.text,
+                    "words": l.words.iter().map(|w| serde_json::json!({"t": w.time_ms, "e": w.end_ms, "text": w.text})).collect::<Vec<_>>()
+                })).collect::<Vec<_>>()
+            });
+            axum::Json(body).into_response()
+        }
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "lyrics lookup cancelled"),
+    }
+}
+
+fn lyrics_no_track() -> Response {
+    axum::Json(serde_json::json!({"ok": false, "reason": "no track", "lines": []})).into_response()
+}
+
+async fn fetch_upstream_track(state: &AppState) -> Option<(String, String, i64)> {
+    let url = format!("{}/api/track", state.upstream.trim_end_matches('/'));
+    let resp = state.client.get(&url).send().await.ok()?;
+    let value: serde_json::Value = resp.json().await.ok()?;
+    if value.get("hasTrack").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let title = value.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if title.trim().is_empty() {
+            return None;
+        }
+        let artist = value.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let duration = value.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(0);
+        return Some((title, artist, duration));
+    }
+    None
+}
+
+use axum::response::IntoResponse as _;
+
+async fn warmup_loop(state: Arc<AppState>) {
+    let mut last_key = String::new();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        let Some((title, artist, duration_ms)) = fetch_upstream_track(&state).await else {
+            last_key.clear();
+            continue;
+        };
+        let key = format!("{title}|{artist}");
+        if key == last_key {
+            continue;
+        }
+        last_key = key.clone();
+        let ct = tokio_util::sync::CancellationToken::new();
+        if let Ok(result) = state.lyrics.get(&title, &artist, duration_ms, false, None, &ct).await {
+            if !result.found && result.source == "unavailable" {
+                // Bounded retry: max 3, 2 minutes apart, same track only (C# parity).
+                for _attempt in 0..3 {
+                    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                    let Some((t2, a2, d2)) = fetch_upstream_track(&state).await else { break };
+                    if format!("{t2}|{a2}") != key {
+                        break;
+                    }
+                    match state.lyrics.get(&t2, &a2, d2, true, None, &ct).await {
+                        Ok(r) if r.found || r.source != "unavailable" => break,
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn is_hop_by_hop(name: &HeaderName) -> bool {
@@ -160,10 +279,20 @@ async fn main() {
         .build()
         .expect("http client");
 
-    let state = Arc::new(AppState { upstream: upstream.clone(), client });
+    let data_dir = std::env::var("SCRCPYBAR_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("LOCALAPPDATA")
+                .map(|a| std::path::PathBuf::from(a).join("ScrcpyBar"))
+                .unwrap_or_else(|_| std::env::temp_dir().join("ScrcpyBar"))
+        });
+    let lyrics = scrcpybar_lyrics::LyricsService::new(data_dir, Vec::new());
+    let state = Arc::new(AppState { upstream: upstream.clone(), client, lyrics });
+    tokio::spawn(warmup_loop(state.clone()));
 
     let app = Router::new()
         .route("/__frontdoor_health", get(|| async { "front-door" }))
+        .route("/api/lyrics", get(lyrics_handler))
         .fallback(proxy)
         .layer(from_fn_with_state(state.clone(), guard))
         .with_state(state);
