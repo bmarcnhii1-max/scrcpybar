@@ -17,7 +17,7 @@ pub struct TrackFacts {
     pub speed: f64,
 }
 
-fn friendly_app_name(pkg: Option<&str>) -> String {
+pub fn friendly_app_name(pkg: Option<&str>) -> String {
     match pkg {
         Some("com.google.android.apps.youtube.music") => "YouTube Music".to_string(),
         Some("com.spotify.music") => "Spotify".to_string(),
