@@ -15,6 +15,58 @@ fn trim_space_dot(s: &str) -> &str {
     s.trim_matches(|c| c == ' ' || c == '·')
 }
 
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn is_known_app(app: &str) -> bool {
+    matches!(
+        app,
+        "YouTube Music"
+            | "Spotify"
+            | "Яндекс Музыка"
+            | "VK"
+            | "VK Музыка"
+            | "SoundCloud"
+            | "Apple Music"
+            | "Deezer"
+    )
+}
+
+/// Clickable track link for Discord (like Spotify native presence).
+/// The companion exposes no media URI, so build the service search URL
+/// from artist + title; unknown players fall back to a web search.
+pub fn track_url(track: &PresenceTrack) -> String {
+    let q_raw = format!("{} {}", track.artist.trim(), track.title.trim());
+    let q = percent_encode_query(q_raw.trim());
+    match track.app_name.trim() {
+        "YouTube Music" => format!("https://music.youtube.com/search?q={q}"),
+        "Spotify" => format!("https://open.spotify.com/search/{q}"),
+        "Яндекс Музыка" => format!("https://music.yandex.ru/search?text={q}"),
+        "VK" | "VK Музыка" => format!("https://vk.com/audio?q={q}"),
+        "SoundCloud" => format!("https://soundcloud.com/search?q={q}"),
+        "Apple Music" => format!("https://music.apple.com/us/search?term={q}"),
+        "Deezer" => format!("https://www.deezer.com/search/{q}"),
+        _ => format!("https://www.google.com/search?q={q}"),
+    }
+}
+
+fn track_button_label(track: &PresenceTrack) -> String {
+    let app = track.app_name.trim();
+    if is_known_app(app) {
+        truncate(&format!("Слушать в {app}"), 32)
+    } else {
+        "Открыть трек".to_string()
+    }
+}
+
 /// C# BuildActivity: null for idle/disconnected/title-less tracks.
 pub fn build_activity(track: &PresenceTrack) -> Option<Value> {
     if !track.connected || !track.has_track || track.title.trim().is_empty() {
@@ -85,6 +137,13 @@ pub fn build_activity(track: &PresenceTrack) -> Option<Value> {
         Value::String(if track.is_playing { "Playing" } else { "Paused" }.to_string()),
     );
     activity.insert("assets".to_string(), Value::Object(assets));
+    // Clickable track: activity url + a button, like Spotify presence.
+    let url = track_url(track);
+    activity.insert("url".to_string(), Value::String(url.clone()));
+    let mut button = Map::new();
+    button.insert("label".to_string(), Value::String(track_button_label(track)));
+    button.insert("url".to_string(), Value::String(url));
+    activity.insert("buttons".to_string(), Value::Array(vec![Value::Object(button)]));
     activity.insert("instance".to_string(), Value::Bool(false));
 
     Some(Value::Object(activity))
