@@ -128,6 +128,9 @@ pub async fn send_activity(
 ) -> Result<(), IpcError> {
     let nonce = crate::activity::new_nonce();
     let payload = crate::activity::build_envelope(activity, &nonce).to_string();
+    if std::env::var_os("SCRCPYBAR_DISCORD_LOG_PAYLOAD").is_some() {
+        tracing::info!("SET_ACTIVITY payload: {payload}");
+    }
     write_frame(conn, 1, &payload, ct).await?;
 
     let deadline = Instant::now() + Duration::from_secs(2);
