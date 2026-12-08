@@ -45,9 +45,11 @@ fn activity_paused_has_no_timestamps() {
 fn activity_has_track_link_and_button() {
     // Like Spotify's presence in Discord: the track is clickable.
     // Companion exposes no media URI, so the bridge builds a service
-    // search URL from artist + title.
+    // search URL from artist + title. Discord links details/state via
+    // details_url/state_url fields (a top-level "url" is ignored).
     let a = build_activity(&track(true, 61_000, 200_000)).expect("activity");
-    assert_eq!(a["url"], "https://music.youtube.com/search?q=Artist%20Song");
+    assert_eq!(a["details_url"], "https://music.youtube.com/search?q=Artist%20Song");
+    assert_eq!(a["state_url"], "https://music.youtube.com/search?q=Artist%20Song");
     assert_eq!(a["buttons"][0]["label"], "Слушать в YouTube Music");
     assert_eq!(a["buttons"][0]["url"], "https://music.youtube.com/search?q=Artist%20Song");
 }
@@ -60,17 +62,19 @@ fn activity_track_link_uses_app_search_and_percent_encodes() {
     t.artist = "Артист".to_string();
     let a = build_activity(&t).expect("activity");
     assert_eq!(
-        a["url"],
+        a["details_url"],
         "https://open.spotify.com/search/%D0%90%D1%80%D1%82%D0%B8%D1%81%D1%82%20%D0%9F%D0%B5%D1%81%D0%BD%D1%8F"
     );
+    assert_eq!(a["state_url"], a["details_url"]);
     assert_eq!(a["buttons"][0]["label"], "Слушать в Spotify");
 }
 
 #[test]
 fn activity_paused_keeps_track_link() {
     let a = build_activity(&track(false, 5_000, 61_000)).expect("activity");
-    assert_eq!(a["url"], "https://music.youtube.com/search?q=Artist%20Song");
-    assert_eq!(a["buttons"][0]["url"], a["url"]);
+    assert_eq!(a["details_url"], "https://music.youtube.com/search?q=Artist%20Song");
+    assert_eq!(a["state_url"], a["details_url"]);
+    assert_eq!(a["buttons"][0]["url"], a["details_url"]);
 }
 
 #[test]
