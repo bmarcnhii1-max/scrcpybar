@@ -138,8 +138,11 @@ pub fn build_activity(track: &PresenceTrack) -> Option<Value> {
     );
     activity.insert("assets".to_string(), Value::Object(assets));
     // Clickable track: details/state links (like Spotify presence) + button.
-    // NOTE: a top-level "url" field is ignored by Discord local RPC;
-    // details_url/state_url are the documented link fields.
+    // NOTE: documented for gateway/Social SDK, but the desktop client's
+    // local-RPC handler drops *_url/buttons entirely (the strings are absent
+    // from all its native binaries, verified on client 1.0.9271: owner and
+    // viewers alike never see them). Kept for forward compatibility if
+    // Discord ever forwards them over local RPC.
     let url = track_url(track);
     activity.insert("details_url".to_string(), Value::String(url.clone()));
     activity.insert("state_url".to_string(), Value::String(url.clone()));
