@@ -137,9 +137,12 @@ pub fn build_activity(track: &PresenceTrack) -> Option<Value> {
         Value::String(if track.is_playing { "Playing" } else { "Paused" }.to_string()),
     );
     activity.insert("assets".to_string(), Value::Object(assets));
-    // Clickable track: activity url + a button, like Spotify presence.
+    // Clickable track: details/state links (like Spotify presence) + button.
+    // NOTE: a top-level "url" field is ignored by Discord local RPC;
+    // details_url/state_url are the documented link fields.
     let url = track_url(track);
-    activity.insert("url".to_string(), Value::String(url.clone()));
+    activity.insert("details_url".to_string(), Value::String(url.clone()));
+    activity.insert("state_url".to_string(), Value::String(url.clone()));
     let mut button = Map::new();
     button.insert("label".to_string(), Value::String(track_button_label(track)));
     button.insert("url".to_string(), Value::String(url));
