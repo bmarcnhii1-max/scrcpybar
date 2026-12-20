@@ -2,7 +2,7 @@
 
 # ScrcpyBar
 
-<img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License">
+<img src="https://img.shields.io/badge/License-ApacheNC--1.0-red.svg" alt="ApacheNC-1.0 License">
 <img src="https://img.shields.io/badge/platform-Windows%2010%2019041%2B-0078D6.svg" alt="Windows 10 19041+">
 <img src="https://img.shields.io/badge/Android-3DDC84.svg" alt="Android">
 <img src="https://img.shields.io/badge/.NET-8-512BD4.svg" alt=".NET 8">
@@ -154,4 +154,4 @@ Spotify, Яндекс Музыка, VK Музыка, SoundCloud, Apple Music, De
 
 ## Лицензия
 
-[MIT](LICENSE) © ScrcpyBar contributors
+[ApacheNC License, Version 1.0 (Apache-2.0 + No Anthropic)](LICENSE) © ScrcpyBar contributors
