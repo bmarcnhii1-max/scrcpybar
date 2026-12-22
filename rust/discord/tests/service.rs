@@ -14,6 +14,7 @@ fn track(playing: bool, pos: i64, dur: i64) -> PresenceTrack {
         app_name: "YouTube Music".to_string(),
         duration_ms: dur,
         position_ms: pos,
+        cover_url: String::new(),
     }
 }
 
@@ -75,6 +76,32 @@ fn activity_paused_keeps_track_link() {
     assert_eq!(a["details_url"], "https://music.youtube.com/search?q=Artist%20Song");
     assert_eq!(a["state_url"], a["details_url"]);
     assert_eq!(a["buttons"][0]["url"], a["details_url"]);
+}
+
+#[test]
+fn activity_uses_https_cover_and_falls_back_to_logo() {
+    let mut t = track(true, 61_000, 200_000);
+    t.cover_url = "https://i.ytimg.com/vi/aVXqY9b1m9I/maxresdefault.jpg".to_string();
+    let a = build_activity(&t).expect("activity");
+    assert_eq!(a["assets"]["large_image"], t.cover_url);
+    // Local/insecure URLs are not usable by Discord's media proxy.
+    t.cover_url = "http://127.0.0.1:39281/cover.png".to_string();
+    let a = build_activity(&t).expect("activity");
+    assert_eq!(a["assets"]["large_image"], "logo");
+    t.cover_url = String::new();
+    let a = build_activity(&t).expect("activity");
+    assert_eq!(a["assets"]["large_image"], "logo");
+}
+
+#[test]
+fn presence_key_changes_when_cover_resolves_but_not_when_empty() {
+    let mut t = track(true, 61_000, 200_000);
+    let without = scrcpybar_parsers::presence_key(&t);
+    t.cover_url = "https://i.ytimg.com/vi/aVXqY9b1m9I/maxresdefault.jpg".to_string();
+    let with = scrcpybar_parsers::presence_key(&t);
+    assert_ne!(without, with);
+    t.cover_url = String::new();
+    assert_eq!(without, scrcpybar_parsers::presence_key(&t));
 }
 
 #[test]

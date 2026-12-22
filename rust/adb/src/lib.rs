@@ -28,6 +28,8 @@ pub struct TrackInfo {
     pub speed: f64,
     pub album_art_path: String,
     pub is_liked: Option<bool>,
+    /// Public https cover URL reported by the player, if any (empty otherwise).
+    pub artwork_uri: String,
 }
 
 impl TrackInfo {
@@ -50,6 +52,7 @@ impl TrackInfo {
             speed: 1.0,
             album_art_path: String::new(),
             is_liked: None,
+            artwork_uri: String::new(),
         }
     }
 }
@@ -74,6 +77,7 @@ impl From<scrcpybar_parsers::TrackFacts> for TrackInfo {
             speed: f.speed,
             album_art_path: String::new(),
             is_liked: None,
+            artwork_uri: String::new(),
         }
     }
 }

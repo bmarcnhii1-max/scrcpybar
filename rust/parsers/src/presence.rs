@@ -9,6 +9,8 @@ pub struct PresenceTrack {
     pub app_name: String,
     pub duration_ms: i64,
     pub position_ms: i64,
+    /// Public https image URL used as Discord large_image; empty = app logo asset.
+    pub cover_url: String,
 }
 
 /// Discord resend-cache key. Bool interpolates C#-style: "True"/"False".
@@ -25,6 +27,7 @@ impl Default for PresenceTrack {
             app_name: String::new(),
             duration_ms: 0,
             position_ms: 0,
+            cover_url: String::new(),
         }
     }
 }
@@ -33,7 +36,7 @@ pub fn presence_key(track: &PresenceTrack) -> String {
     if !track.connected || !track.has_track {
         return "idle".to_string();
     }
-    format!(
+    let base = format!(
         "{}|{}|{}|{}|{}|{}",
         track.title,
         track.artist,
@@ -41,7 +44,12 @@ pub fn presence_key(track: &PresenceTrack) -> String {
         if track.is_playing { "True" } else { "False" },
         track.duration_ms / 15000,
         track.position_ms / 5000
-    )
+    );
+    if track.cover_url.is_empty() {
+        base
+    } else {
+        format!("{base}|{}", track.cover_url)
+    }
 }
 
 pub fn format_min_sec(total_seconds: i64) -> String {

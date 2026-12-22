@@ -333,6 +333,7 @@ impl AdbService {
             speed: session.get("playbackSpeed").and_then(|v| v.as_f64()).unwrap_or(1.0),
             album_art_path: String::new(),
             is_liked,
+            artwork_uri: js("artworkUri"),
         })
     }
 

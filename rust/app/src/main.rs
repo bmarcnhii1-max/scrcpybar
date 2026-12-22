@@ -9,6 +9,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod cover;
 mod payloads;
 mod setup;
 mod tray;
@@ -381,7 +382,7 @@ async fn presence_pump(state: Arc<AppState>, tx: tokio::sync::watch::Sender<Opti
 async fn fetch_presence_track(state: &AppState) -> scrcpybar_discord::PresenceTrack {
     use scrcpybar_discord::PresenceTrack;
     let t = state.adb.get_now_playing(false).await;
-    PresenceTrack {
+    let mut track = PresenceTrack {
         connected: t.connected,
         has_track: t.has_track,
         title: t.title,
@@ -391,7 +392,14 @@ async fn fetch_presence_track(state: &AppState) -> scrcpybar_discord::PresenceTr
         app_name: t.app_name,
         duration_ms: t.duration_ms,
         position_ms: t.position_ms,
+        cover_url: String::new(),
+    };
+    if state.discord.enabled() && track.connected && track.has_track && !track.title.trim().is_empty() {
+        if let Some(url) = cover::resolve_cover(&track.title, &track.artist, &t.artwork_uri).await {
+            track.cover_url = url;
+        }
     }
+    track
 }
 
 fn read_appsettings() -> (Option<String>, Option<bool>) {

@@ -126,7 +126,12 @@ pub fn build_activity(track: &PresenceTrack) -> Option<Value> {
         trim_space_dot(&format!("{} · {}", track.album, track.app_name)).to_string()
     };
     let mut assets = Map::new();
-    assets.insert("large_image".to_string(), Value::String("logo".to_string()));
+    let large_image = if track.cover_url.starts_with("https://") {
+        track.cover_url.clone()
+    } else {
+        "logo".to_string()
+    };
+    assets.insert("large_image".to_string(), Value::String(large_image));
     assets.insert("large_text".to_string(), Value::String(truncate(&large_text_raw, 128)));
     assets.insert(
         "small_image".to_string(),

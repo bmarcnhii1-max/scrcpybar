@@ -159,6 +159,7 @@ fn vectors_parity() {
         app_name: String::new(),
         duration_ms: dur,
         position_ms: pos,
+        cover_url: String::new(),
     };
     let presence_in = [
         mk(true, true, "Song", "Artist", "Album", true, 200000, 61000),
