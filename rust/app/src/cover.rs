@@ -74,6 +74,97 @@ pub fn first_video_id(html: &str) -> Option<String> {
     None
 }
 
+/// Extract the videoId of the first YouTube Music "Song" result from a
+/// youtubei/v1/search WEB_REMIX response; falls back to the first item that
+/// has a playlistItemData.videoId. This gives album art (art tracks), unlike
+/// plain YouTube search which often picks the music video frame.
+pub fn ytm_song_video_id(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let mut renderers = Vec::new();
+    collect_renderers(&v, &mut renderers);
+    let mut first_any: Option<String> = None;
+    for r in renderers {
+        let Some(id) = find_video_id(r) else { continue };
+        if !is_video_id(&id) {
+            continue;
+        }
+        let sub = second_column_text(r);
+        if sub.trim_start().starts_with("Song") {
+            return Some(id);
+        }
+        if first_any.is_none() {
+            first_any = Some(id);
+        }
+    }
+    first_any
+}
+
+fn collect_renderers<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(r) = map.get("musicResponsiveListItemRenderer") {
+                out.push(r);
+            }
+            for val in map.values() {
+                collect_renderers(val, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for val in arr {
+                collect_renderers(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_video_id(id: &str) -> bool {
+    id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn find_video_id(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(id) = map
+                .get("playlistItemData")
+                .and_then(|p| p.get("videoId"))
+                .and_then(|x| x.as_str())
+            {
+                return Some(id.to_string());
+            }
+            if let Some(id) = map.get("videoId").and_then(|x| x.as_str()) {
+                return Some(id.to_string());
+            }
+            for val in map.values() {
+                if let Some(id) = find_video_id(val) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(find_video_id),
+        _ => None,
+    }
+}
+
+fn second_column_text(r: &serde_json::Value) -> String {
+    let runs = r
+        .get("flexColumns")
+        .and_then(|c| c.get(1))
+        .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+        .and_then(|c| c.get("text"))
+        .and_then(|t| t.get("runs"))
+        .and_then(|x| x.as_array());
+    match runs {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        None => String::new(),
+    }
+}
+
 pub fn thumbnail_url(video_id: &str, maxres: bool) -> String {
     if maxres {
         format!("https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg")
@@ -133,7 +224,54 @@ pub async fn resolve_cover(title: &str, artist: &str, artwork_uri: &str) -> Opti
     cover
 }
 
+async fn best_thumbnail(video_id: &str) -> Option<String> {
+    let maxres = thumbnail_url(video_id, true);
+    let ok = match resolver().client.head(&maxres).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    };
+    Some(if ok { maxres } else { thumbnail_url(video_id, false) })
+}
+
+/// YouTube Music search: first "Song" row is normally an art track whose
+/// thumbnail is the real album cover (not a music video frame).
+async fn fetch_youtube_music_cover(artist: &str, title: &str) -> Option<String> {
+    let query = if artist.trim().is_empty() {
+        title.to_string()
+    } else {
+        format!("{} {}", artist.trim(), title)
+    };
+    let body = serde_json::json!({
+        "context": { "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": "1.20240101.01.00",
+            "hl": "en",
+            "gl": "US"
+        }},
+        "query": query
+    });
+    let resp = resolver()
+        .client
+        .post("https://music.youtube.com/youtubei/v1/search?key=AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30")
+        .header("origin", "https://music.youtube.com")
+        .header("accept-language", "en-US,en;q=0.9")
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        tracing::debug!("cover: ytmusic search status {}", resp.status());
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    let id = ytm_song_video_id(&text)?;
+    best_thumbnail(&id).await
+}
+
 async fn fetch_youtube_cover(artist: &str, title: &str) -> Option<String> {
+    if let Some(url) = fetch_youtube_music_cover(artist, title).await {
+        return Some(url);
+    }
     let query = if artist.trim().is_empty() {
         title.to_string()
     } else {
@@ -153,16 +291,7 @@ async fn fetch_youtube_cover(artist: &str, title: &str) -> Option<String> {
     }
     let html = resp.text().await.ok()?;
     let id = first_video_id(&html)?;
-    let maxres = thumbnail_url(&id, true);
-    let ok = match r.client.head(&maxres).send().await {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
-    };
-    Some(if ok {
-        maxres
-    } else {
-        thumbnail_url(&id, false)
-    })
+    best_thumbnail(&id).await
 }
 
 #[cfg(test)]
@@ -185,6 +314,35 @@ mod tests {
         assert_eq!(first_video_id(html).as_deref(), Some("aVXqY9b1m9I"));
         assert_eq!(first_video_id("no ids here"), None);
         assert_eq!(first_video_id(r#""videoId":"short""#), None);
+    }
+
+    #[test]
+    fn picks_ytm_song_result_video_id() {
+        let json = r#"{
+          "contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {"sectionListRenderer": {"contents": [{
+            "itemSectionRenderer": {"contents": [
+              {"musicResponsiveListItemRenderer": {
+                "playlistItemData": {"videoId": "VIDEOmv0001"},
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Фотограф (клип)"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Video • Some Channel"}]}}}
+                ]
+              }},
+              {"musicResponsiveListItemRenderer": {
+                "playlistItemData": {"videoId": "0EbfXAhW2M8"},
+                "flexColumns": [
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Фотограф (feat. Superkomfort)"}]}}},
+                  {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song • Электрофорез"}]}}}
+                ]
+              }}
+            ]}}
+          ]}}}}
+        }"#;
+        assert_eq!(ytm_song_video_id(json).as_deref(), Some("0EbfXAhW2M8"));
+        // No song row: first row with a videoId is still usable.
+        let only_video = json.replace("Song • Электрофорез", "Video • Электрофорез");
+        assert_eq!(ytm_song_video_id(&only_video).as_deref(), Some("VIDEOmv0001"));
+        assert_eq!(ytm_song_video_id("{}"), None);
     }
 
     #[test]
