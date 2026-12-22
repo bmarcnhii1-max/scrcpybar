@@ -93,7 +93,10 @@ fn main() {
         }
     }
 
-    let silence = find_first(&[repo_root.join("ScrcpyBar.Bridge/silence.wav")]);
+    let silence = find_first(&[
+        repo_root.join("rust/app/assets/silence.wav"),
+        repo_root.join("ScrcpyBar.Bridge/silence.wav"),
+    ]);
     if let Some(s) = silence {
         if copy_to_out(&s, "silence.wav") {
             println!("cargo:rustc-cfg=has_silence");
@@ -104,7 +107,11 @@ fn main() {
     let pinned_dir = out_dir.join("pinned");
     let _ = std::fs::create_dir_all(&pinned_dir);
     let mut entries: Vec<(String, String)> = Vec::new();
-    let src_dir = repo_root.join("ScrcpyBar.Bridge/PinnedLyrics");
+    let src_dir = find_first(&[
+        repo_root.join("rust/app/assets/pinned"),
+        repo_root.join("ScrcpyBar.Bridge/PinnedLyrics"),
+    ])
+    .unwrap_or_else(|| repo_root.join("rust/app/assets/pinned"));
     if let Ok(files) = std::fs::read_dir(&src_dir) {
         for f in files.flatten() {
             let p = f.path();
