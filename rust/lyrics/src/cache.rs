@@ -6,7 +6,9 @@ use super::LyricsResult;
 /// grouped timings, trailing --source-- section (default "lrclib").
 pub fn parse_cached(raw: &str) -> LyricsResult {
     let mut source = "lrclib".to_string();
-    let mut text = raw.to_string();
+    // Normalize CRLF: Windows checkouts and older cache files may use \r\n,
+    // which would otherwise hide the --synced--/--words--/--source-- markers.
+    let mut text = raw.replace("\r\n", "\n");
     if let Some(at) = text.rfind("\n--source--\n") {
         let s = text[at + "\n--source--\n".len()..].trim().to_string();
         if !s.is_empty() {

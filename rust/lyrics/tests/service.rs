@@ -38,6 +38,13 @@ fn cache_roundtrip() {
 }
 
 #[test]
+fn cache_with_crlf_markers_parses() {
+    let lf = scrcpybar_lyrics::cache::serialize(&sample_result());
+    let crlf = lf.replace('\n', "\r\n");
+    assert_eq!(scrcpybar_lyrics::cache::parse_cached(&crlf), sample_result());
+}
+
+#[test]
 fn parse_real_cache_file() {
     let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/cache-sample.lyrics")).unwrap();
     let parsed = scrcpybar_lyrics::cache::parse_cached(&raw);
