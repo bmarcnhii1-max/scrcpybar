@@ -1,3 +1,4 @@
+*.blood text eol=lf
 *.keystore binary
 *.pfx binary
 *.pdb binary
