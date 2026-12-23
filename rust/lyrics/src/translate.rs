@@ -96,14 +96,20 @@ impl LyricsService {
     }
 
     async fn translate_lines(&self, texts: &[String], lang: &str, ct: &CancellationToken) -> Result<Option<Vec<String>>, Cancelled> {
-        if let Some(via_google) = self.translate_google(texts, lang, ct).await? {
-            return Ok(Some(via_google));
-        }
-        // MyMemory fallback is wired for en->ru only (source detection there is weak).
+        let google = self.translate_google(texts, lang, ct).await?;
+        // MyMemory is wired for en->ru only (source detection there is weak).
+        // For ru, translate with both providers and keep, per line, the
+        // variant whose syllable count is closer to the original (rhythm fit).
         if lang == "ru" {
-            return self.translate_mymemory(texts, lang, ct).await;
+            let mymemory = self.translate_mymemory(texts, lang, ct).await?;
+            return Ok(match (google, mymemory) {
+                (Some(g), Some(m)) => Some(pick_best_translation(texts, &g, &m)),
+                (Some(g), None) => Some(g),
+                (None, Some(m)) => Some(m),
+                (None, None) => None,
+            });
         }
-        Ok(None)
+        Ok(google)
     }
 
     async fn translate_google(&self, texts: &[String], lang: &str, ct: &CancellationToken) -> Result<Option<Vec<String>>, Cancelled> {
@@ -223,6 +229,53 @@ impl LyricsService {
     }
 }
 
+fn is_cyrillic_vowel(c: char) -> bool {
+    matches!(c, 'а' | 'е' | 'ё' | 'и' | 'о' | 'у' | 'ы' | 'э' | 'ю' | 'я' | 'і' | 'ї' | 'є' | 'А' | 'Е' | 'Ё' | 'И' | 'О' | 'У' | 'Ы' | 'Э' | 'Ю' | 'Я' | 'І' | 'Ї' | 'Є')
+}
+
+fn is_latin_vowel(c: char) -> bool {
+    matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'A' | 'E' | 'I' | 'O' | 'U' | 'Y' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'è' | 'é' | 'ê' | 'ë' | 'ì' | 'í' | 'î' | 'ï' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ù' | 'ú' | 'û' | 'ü' | 'ý' | 'ÿ')
+}
+
+/// Heuristic syllable count for rhythm matching: Cyrillic counts every vowel,
+/// Latin counts vowel groups (diphthongs count once).
+pub fn count_syllables(text: &str) -> u64 {
+    let mut syllables: u64 = 0;
+    let mut prev_latin_vowel = false;
+    for c in text.chars() {
+        if is_cyrillic_vowel(c) {
+            syllables += 1;
+            prev_latin_vowel = false;
+        } else if is_latin_vowel(c) {
+            if !prev_latin_vowel {
+                syllables += 1;
+            }
+            prev_latin_vowel = true;
+        } else {
+            prev_latin_vowel = false;
+        }
+    }
+    syllables
+}
+
+/// Per line, pick the candidate whose syllable count is closer to the
+/// source line; ties keep the first candidate (Google). Lengths must match source.
+pub fn pick_best_translation(source: &[String], a: &[String], b: &[String]) -> Vec<String> {
+    source
+        .iter()
+        .enumerate()
+        .map(|(i, src)| {
+            let target = count_syllables(src);
+            let da = count_syllables(&a[i]).abs_diff(target);
+            let db = count_syllables(&b[i]).abs_diff(target);
+            if db < da {
+                b[i].clone()
+            } else {
+                a[i].clone()
+            }
+        })
+        .collect()
+}
 pub fn chunk_lines(texts: &[String], max_chars: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();

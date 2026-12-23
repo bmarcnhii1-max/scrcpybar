@@ -38,6 +38,22 @@ fn cache_roundtrip() {
 }
 
 #[test]
+fn syllable_counts_and_rhythm_pick() {
+    assert_eq!(count_syllables("I'm crazy"), 3);
+    assert_eq!(count_syllables("hello world"), 3);
+    assert_eq!(count_syllables("Я сошла с ума"), 5);
+    assert_eq!(count_syllables(""), 0);
+    // Source "hello world" (3): a="hi" (1, delta 2) loses to b="hello" (2, delta 1).
+    let src = vec!["hello world".to_string()];
+    let a = vec!["hi".to_string()];
+    let b = vec!["hello".to_string()];
+    assert_eq!(pick_best_translation(&src, &a, &b), b);
+    // Tie keeps the first candidate (Google).
+    let a2 = vec!["hello".to_string()];
+    assert_eq!(pick_best_translation(&src, &a2, &b), a2);
+}
+
+#[test]
 fn cache_with_crlf_markers_parses() {
     let lf = scrcpybar_lyrics::cache::serialize(&sample_result());
     let crlf = lf.replace('\n', "\r\n");

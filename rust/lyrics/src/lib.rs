@@ -2,7 +2,7 @@ pub mod cache;
 pub mod providers;
 pub mod translate;
 
-pub use translate::{chunk_lines, is_mostly_ascii, looks_like_target};
+pub use translate::{chunk_lines, count_syllables, is_mostly_ascii, looks_like_target, pick_best_translation};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
