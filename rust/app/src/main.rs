@@ -15,6 +15,7 @@ mod setup;
 mod tray;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use axum::{
     body::Body,
     extract::{Query, Request, State},
@@ -30,6 +31,7 @@ struct AppState {
     client: reqwest::Client,
     lyrics: scrcpybar_lyrics::LyricsService,
     discord: Arc<scrcpybar_discord::DiscordService>,
+    translate: Arc<TranslateSettings>,
     #[allow(dead_code)]
     smtc: Arc<scrcpybar_smtc::SmtcHandle>,
     adb: Arc<scrcpybar_adb::AdbService>,
@@ -441,6 +443,58 @@ struct LyricsQuery {
     lang: Option<String>,
 }
 
+pub struct TranslateSettings {
+    enabled: AtomicBool,
+    path: std::path::PathBuf,
+}
+
+impl TranslateSettings {
+    pub fn load(data_dir: &std::path::Path) -> Self {
+        let path = data_dir.join("settings.json");
+        let enabled = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("translateLyrics").and_then(|x| x.as_bool()))
+            .unwrap_or(true);
+        TranslateSettings {
+            enabled: AtomicBool::new(enabled),
+            path,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::SeqCst);
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = serde_json::json!({ "translateLyrics": on }).to_string();
+        let tmp = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SettingsQuery {
+    translate: Option<bool>,
+}
+
+async fn settings_get(State(state): State<Arc<AppState>>) -> Response {
+    axum::Json(serde_json::json!({ "translateLyrics": state.translate.enabled() })).into_response()
+}
+
+async fn settings_post(State(state): State<Arc<AppState>>, Query(q): Query<SettingsQuery>) -> Response {
+    if let Some(v) = q.translate {
+        state.translate.set_enabled(v);
+    }
+    settings_get(State(state)).await
+}
+
 async fn lyrics_handler(State(state): State<Arc<AppState>>, Query(q): Query<LyricsQuery>) -> Response {
     let (title, artist, duration_ms) = if let Some(t) = &q.title {
         if !t.trim().is_empty() {
@@ -459,9 +513,11 @@ async fn lyrics_handler(State(state): State<Arc<AppState>>, Query(q): Query<Lyri
     };
 
     let force = q.refresh.as_deref() == Some("true");
+    // Translation is optional: when disabled (tray/dashboard), ignore lang.
+    let effective_lang = if state.translate.enabled() { q.lang.as_deref() } else { None };
     match state
         .lyrics
-        .get(&title, &artist, duration_ms, force, q.lang.as_deref(), &tokio_util::sync::CancellationToken::new())
+        .get(&title, &artist, duration_ms, force, effective_lang, &tokio_util::sync::CancellationToken::new())
         .await
     {
         Ok(result) => {
@@ -792,20 +848,23 @@ fn main() {
     handle.spawn(async move {
         async_main(cancel_spawn, Some(discord_tx)).await;
     });
-    let discord = discord_rx.recv().unwrap_or_else(|_| {
-        Arc::new(scrcpybar_discord::DiscordService::new(
-            String::new(),
-            false,
-            current_data_dir(),
-        ))
+    let (discord, translate) = discord_rx.recv().unwrap_or_else(|_| {
+        (
+            Arc::new(scrcpybar_discord::DiscordService::new(
+                String::new(),
+                false,
+                current_data_dir(),
+            )),
+            Arc::new(TranslateSettings::load(&current_data_dir())),
+        )
     });
-    tray::run_tray(Arc::new(tray::TrayShared { discord, cancel }));
+    tray::run_tray(Arc::new(tray::TrayShared { discord, translate, cancel }));
     std::process::exit(0);
 }
 
 async fn async_main(
     cancel: tokio_util::sync::CancellationToken,
-    discord_out: Option<std::sync::mpsc::Sender<Arc<scrcpybar_discord::DiscordService>>>,
+    discord_out: Option<std::sync::mpsc::Sender<(Arc<scrcpybar_discord::DiscordService>, Arc<TranslateSettings>)>>,
 ) {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -832,6 +891,7 @@ async fn async_main(
         scrcpybar_discord::resolve_enabled(cfg_enabled, &data_dir),
         data_dir.clone(),
     ));
+    let translate = Arc::new(TranslateSettings::load(&data_dir));
     let silence_path = ensure_silence(&data_dir);
     let smtc_handle = scrcpybar_smtc::SmtcHandle::start(silence_path);
     let smtc_events_std = smtc_handle.take_event_receiver();
@@ -847,6 +907,7 @@ async fn async_main(
         client,
         lyrics,
         discord,
+        translate: translate.clone(),
         smtc: smtc_handle.clone(),
         adb,
         lan_token,
@@ -869,7 +930,7 @@ async fn async_main(
     let (track_tx, track_rx) = tokio::sync::watch::channel(None);
     tokio::spawn(presence_pump(state.clone(), track_tx));
     if let Some(tx) = &discord_out {
-        let _ = tx.send(state.discord.clone());
+        let _ = tx.send((state.discord.clone(), state.translate.clone()));
     }
     if state.discord.configured() {
         let discord = state.discord.clone();
@@ -886,6 +947,7 @@ async fn async_main(
         .route("/icon-512.png", get(icon512_handler))
         .route("/api/lyrics", get(lyrics_handler))
         .route("/api/discord", get(discord_get).post(discord_post))
+        .route("/api/settings", get(settings_get).post(settings_post))
         .route("/api/track", get(track_handler))
         .route("/api/play-pause", axum::routing::post(play_pause_handler))
         .route("/api/next", axum::routing::post(next_handler))

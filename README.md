@@ -131,7 +131,7 @@ phone, and the port is forwarded to the PC via `adb forward`.
 | **Mouse seek** | Drag the progress bar right in the widget. |
 | **Controls** | ⏮ ⏯ ⏭, volume, pause — all from the overlay. |
 | **Single phone** | Device selection is pinned in `device.txt` or via `SCRCPYBAR_DEVICE`. |
-| **Translation** | Lyrics translation to Russian, English or Ukrainian (follows the widget language). |
+| **Translation** | Lyrics translation to Russian, English or Ukrainian (follows the widget language). Optional: toggle **Переводить слова** in the tray menu or **Переводить** in the dashboard; when off, lyrics stay in the original language regardless of the widget language. |
 | **Discord Rich Presence** | Current track, artist, progress and album cover in your Discord status. Works out of the box with Discord Desktop running. |
 | **LAN dashboard** | Optional web remote with token protection; loopback-only by default. |
 

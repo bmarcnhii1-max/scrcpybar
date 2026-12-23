@@ -89,7 +89,7 @@ body { background: var(--bg); background-image: radial-gradient(120px 120px at 1
 <button class="btn" id="lyrBtn" onclick="toggleLyrics()" title="Текст песни"><svg viewBox="0 0 24 24"><path d="M4 5h16v2H4zm0 4h16v2H4zm0 4h10v2H4zm0 4h10v2H4z"/></svg></button>
 </div>
 <div class="lyr-wrap" id="lyrWrap">
-<div class="lyr-head"><span>Текст песни</span><span><span id="lyrSrc"></span> <button class="lyr-ru" id="lyrRuBtn" onclick="toggleRuLyric()">RU</button> <button class="lyr-jump" id="lyrJump" onclick="jumpToCurrent()">▼ к строке</button></span></div>
+<div class="lyr-head"><span>Текст песни</span><span><span id="lyrSrc"></span> <button class="lyr-ru" id="lyrRuBtn" onclick="toggleRuLyric()">Переводить</button> <button class="lyr-jump" id="lyrJump" onclick="jumpToCurrent()">▼ к строке</button></span></div>
 <div class="lyr-box" id="lyrBox"><div class="lyr-empty">загрузка...</div></div>
 </div>
 <div class="bot"><span>USB &middot; ADB &middot; <span id="dashVer"></span></span><div class="vol"><input type="range" id="volSlider" min="0" max="15" step="1" value="0" title="Громкость"><span id="volLevel">–</span></div></div>
@@ -110,9 +110,16 @@ function toggleRuLyric() {
     lyrRu = !lyrRu;
     try { localStorage.setItem('lyrRu', lyrRu ? '1' : '0'); } catch (e) {}
     $('lyrRuBtn').style.opacity = lyrRu ? '1' : '0.45';
+    fetch('/api/settings?translate=' + (lyrRu ? 'true' : 'false'), { method: 'POST', headers: H }).catch(() => {});
     lyrKey = '';
     loadLyrics();
 }
+fetch('/api/settings', { headers: H }).then(r => r.ok ? r.json() : null).then(d => {
+    if (d && typeof d.translateLyrics === 'boolean') {
+        lyrRu = d.translateLyrics;
+        $('lyrRuBtn').style.opacity = lyrRu ? '1' : '0.45';
+    }
+}).catch(() => {});
 try { if (localStorage.getItem('lyr') === '0') { document.getElementById('lyrWrap').style.display = 'none'; document.getElementById('lyrBtn').classList.add('ghost-off'); } } catch (e) {}
 try { if (localStorage.getItem('lyrRu') === '1') document.getElementById('lyrRuBtn').style.opacity = '1'; else document.getElementById('lyrRuBtn').style.opacity = '0.45'; } catch (e) {}
 function toggleLyrics() {

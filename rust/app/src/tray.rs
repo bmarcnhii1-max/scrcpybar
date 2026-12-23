@@ -12,6 +12,7 @@ use winit::window::WindowId;
 
 pub struct TrayShared {
     pub discord: Arc<scrcpybar_discord::DiscordService>,
+    pub translate: Arc<crate::TranslateSettings>,
     pub cancel: CancellationToken,
 }
 
@@ -26,6 +27,7 @@ struct TrayApp {
     status_item: Option<MenuItem>,
     autorun_item: Option<CheckMenuItem>,
     discord_item: Option<CheckMenuItem>,
+    translate_item: Option<CheckMenuItem>,
     last_ping: Instant,
     reasserts: u32,
 }
@@ -57,6 +59,7 @@ pub fn run_tray(shared: Arc<TrayShared>) {
         status_item: None,
         autorun_item: None,
         discord_item: None,
+        translate_item: None,
         last_ping: Instant::now(),
         reasserts: 0,
     };
@@ -186,6 +189,35 @@ fn ping_bridge_ok() -> bool {
     }
 }
 
+#[cfg(windows)]
+fn force_dark_menu(menu: &tray_icon::menu::Menu) {
+    use tray_icon::menu::MenuTheme;
+    // Best effort: muda Dark theme for owner-drawn items + Win32 dark-mode
+    // theme class on the tray owner window so TrackPopupMenu renders dark.
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowTheme(hwnd: *mut std::ffi::c_void, sub_app_name: *const u16, sub_id_list: *const u16) -> i32;
+    }
+    unsafe {
+        let class_w: Vec<u16> = "tray_icon_app\0".encode_utf16().collect();
+        let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+            windows::core::PCWSTR(class_w.as_ptr()),
+            windows::core::PCWSTR::null(),
+        ) else {
+            return;
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+        let _ = menu.set_theme_for_hwnd(hwnd.0 as isize, MenuTheme::Dark);
+        let theme_w: Vec<u16> = "DarkMode_Explorer\0".encode_utf16().collect();
+        let _ = SetWindowTheme(hwnd.0, theme_w.as_ptr(), std::ptr::null());
+    }
+}
+
+#[cfg(not(windows))]
+fn force_dark_menu(_menu: &tray_icon::menu::Menu) {}
+
 impl TrayApp {
     fn sync_checks(&self) {
         if let Some(item) = &self.autorun_item {
@@ -194,6 +226,9 @@ impl TrayApp {
         if let Some(item) = &self.discord_item {
             item.set_checked(self.shared.discord.enabled());
             item.set_enabled(self.shared.discord.configured());
+        }
+        if let Some(item) = &self.translate_item {
+            item.set_checked(self.shared.translate.enabled());
         }
     }
 
@@ -211,6 +246,12 @@ impl TrayApp {
             self.shared.discord.enabled(),
             None,
         );
+        let translate_item = CheckMenuItem::new(
+            "Переводить слова",
+            true,
+            self.shared.translate.enabled(),
+            None,
+        );
         let exit = MenuItem::new("Выход", true, None);
 
         let menu = Menu::new();
@@ -220,6 +261,7 @@ impl TrayApp {
         let _ = menu.append(&setup);
         let _ = menu.append(&autorun);
         let _ = menu.append(&discord_item);
+        let _ = menu.append(&translate_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&exit);
 
@@ -229,6 +271,8 @@ impl TrayApp {
         self.status_item = Some(status);
         self.autorun_item = Some(autorun);
         self.discord_item = Some(discord_item);
+        self.translate_item = Some(translate_item);
+        let menu_for_theme = menu.clone();
 
         match TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -238,7 +282,10 @@ impl TrayApp {
             .with_menu_on_right_click(false)
             .build()
         {
-            Ok(tray) => self.tray = Some(tray),
+            Ok(tray) => {
+                self.tray = Some(tray);
+                force_dark_menu(&menu_for_theme);
+            }
             Err(e) => eprintln!("tray icon build failed: {e}"),
         }
     }
@@ -264,8 +311,13 @@ impl ApplicationHandler<UserEvent> for TrayApp {
             UserEvent::Menu(ev) => {
                 let id = ev.id().clone();
                 let is_discord = self.discord_item.as_ref().map(|i| i.id() == &id).unwrap_or(false);
+                let is_translate = self.translate_item.as_ref().map(|i| i.id() == &id).unwrap_or(false);
                 let is_autorun = self.autorun_item.as_ref().map(|i| i.id() == &id).unwrap_or(false);
-                if is_discord {
+                if is_translate {
+                    let want = self.translate_item.as_ref().map(|i| i.is_checked()).unwrap_or(false);
+                    self.shared.translate.set_enabled(want);
+                    self.sync_checks();
+                } else if is_discord {
                     // muda toggles the checkmark before the event: apply that state.
                     let want = self.discord_item.as_ref().map(|i| i.is_checked()).unwrap_or(false);
                     self.shared.discord.set_enabled(want);
