@@ -1,0 +1,622 @@
+/// ScrcpyBar Blood PoC: a tiny CLI over the live Rust bridge HTTP API
+/// (default http://127.0.0.1:39281) plus offline LRC/TTML parsers ported
+/// from rust/parsers. The production bridge stays Rust; this package is an
+/// experiment (Blood is pre-alpha, Windows support is experimental).
+namespace scrcpybar
+
+pub struct LyricWord {
+    time_ms: i64,
+    end_ms: i64,
+    text: str,
+}
+
+pub struct LyricLine {
+    time_ms: i64,
+    text: str,
+    words: Vec<LyricWord>,
+}
+
+fn is_ws_cp(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 160
+}
+
+fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 128 {
+        out.push(c.to_u8())
+    } else if c < 2048 {
+        out.push((192 + c / 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    } else if c < 65536 {
+        out.push((224 + c / 4096).to_u8())
+        out.push((128 + (c / 64) % 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    } else {
+        out.push((240 + c / 262144).to_u8())
+        out.push((128 + (c / 4096) % 64).to_u8())
+        out.push((128 + (c / 64) % 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    }
+}
+
+fn bytes_to_str(bytes: Vec<u8>) -> str {
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+fn collapse_ws(text: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let in_ws = true
+    for c in text.chars() {
+        if is_ws_cp(c) {
+            if !in_ws {
+                out.push(32)
+                in_ws = true
+            }
+        } else {
+            push_utf8(mut out, c)
+            in_ws = false
+        }
+    }
+    if in_ws && !out.is_empty() && out[out.len() - 1] == 32 {
+        let _ = try { out.pop()? } catch { std.NotFound { .. } => 0u8 }
+    }
+    bytes_to_str(out)
+}
+
+fn lower_cp(c: u32) -> u32 {
+    if c >= 65 && c <= 90 {
+        c + 32
+    } else if c >= 1040 && c <= 1071 {
+        c + 32
+    } else if c == 1025 {
+        1077
+    } else if c == 1105 {
+        1077
+    } else {
+        c
+    }
+}
+
+fn parse_u64_or(s: str, fb: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fb,
+        std.Overflow { .. } => fb,
+    }
+}
+
+fn find_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(s.find_from(needle, from)?) } catch { NotFound { .. } => .None }
+}
+
+fn fraction_millis(frac: str) -> i64 {
+    let n = parse_u64_or(frac, 0).to_i64()
+    if frac.len() == 1 {
+        n * 100
+    } else if frac.len() == 2 {
+        n * 10
+    } else if frac.len() == 3 {
+        n
+    } else {
+        0
+    }
+}
+
+/// Parse a stamp body like "01:23.45" or "01:23:450" to milliseconds.
+fn parse_stamp(inside: str) -> Option<i64> {
+    let parts = inside.split(":")
+    if parts.len() == 2 {
+        let mm = parse_u64_or(parts[0], 0)
+        let rest = parts[1]
+        let dot = find_opt(rest, ".", 0)
+        let sec_s = match dot {
+            .Some(p) => rest[0..p].clone(),
+            .None => rest.clone(),
+        }
+        let frac_s = match dot {
+            .Some(p) => rest[p + 1..].clone(),
+            .None => "",
+        }
+        let ss = parse_u64_or(sec_s, 0)
+        .Some(((mm * 60 + ss) * 1000).to_i64() + fraction_millis(frac_s))
+    } else if parts.len() == 3 {
+        let mm = parse_u64_or(parts[0], 0)
+        let ss = parse_u64_or(parts[1], 0)
+        .Some(((mm * 60 + ss) * 1000).to_i64() + fraction_millis(parts[2]))
+    } else {
+        .None
+    }
+}
+
+fn strip_tags(text: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let lt = find_opt(text, "<", i)
+        match lt {
+            .Some(p) => {
+                out = concat_bytes(move out, text[i..p])
+                match find_opt(text, ">", p) {
+                    .Some(gt) => {
+                        out.push(32)
+                        i = gt + 1
+                    }
+                    .None => {
+                        i = n
+                    }
+                }
+            }
+            .None => {
+                out = concat_bytes(move out, text[i..n])
+                i = n
+            }
+        }
+    }
+    bytes_to_str(out)
+}
+
+fn concat_bytes(move out: Vec<u8>, s: str) -> Vec<u8> {
+    for b in std.bytes.of_str(s) {
+        out.push(b)
+    }
+    out
+}
+
+fn decode_entities(text: str) -> str {
+    let named = text
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    let n = named.len()
+    while i < n {
+        match find_opt(named, "&#", i) {
+            .Some(p) => {
+                out = concat_bytes(move out, named[i..p])
+                match find_opt(named, ";", p) {
+                    .Some(semi) => {
+                        let num_s = named[p + 2..semi]
+                        let cp = parse_u64_or(num_s, 0)
+                        if cp > 0 {
+                            push_utf8(mut out, cp.to_u32())
+                        }
+                        i = semi + 1
+                    }
+                    .None => {
+                        out = concat_bytes(move out, named[p..n])
+                        i = n
+                    }
+                }
+            }
+            .None => {
+                out = concat_bytes(move out, named[i..n])
+                i = n
+            }
+        }
+    }
+    bytes_to_str(out)
+}
+
+fn parse_inline_words(text: str) -> Vec<LyricWord> {
+    let words: Vec<LyricWord> = Vec.new()
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let lt = match find_opt(text, "<", i) {
+            .Some(p) => p,
+            .None => break,
+        }
+        let gt = match find_opt(text, ">", lt) {
+            .Some(p) => p,
+            .None => break,
+        }
+        let inside = text[lt + 1..gt]
+        let stamp = parse_stamp(inside)
+        match stamp {
+            .Some(t) => {
+                let next_lt = find_opt(text, "<", gt + 1) ?? n
+                let word = collapse_ws(text[gt + 1..next_lt]).trim().clone()
+                if !word.is_empty() {
+                    words.push(LyricWord { time_ms: t, end_ms: 0, text: word })
+                }
+                i = gt + 1
+            }
+            .None => {
+                i = gt + 1
+            }
+        }
+    }
+    let j = 0u64
+    while j + 1 < words.len() {
+        let next_t = words[j + 1].time_ms
+        words[j].end_ms = next_t
+        j += 1
+    }
+    words
+}
+
+fn sort_lines(move lines: Vec<LyricLine>) -> Vec<LyricLine> {
+    let n = lines.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if lines[j].time_ms < lines[i].time_ms {
+                let a = lines[i].text.clone()
+                lines[i].text = lines[j].text.clone()
+                lines[j].text = a
+                let ta = lines[i].time_ms
+                lines[i].time_ms = lines[j].time_ms
+                lines[j].time_ms = ta
+                let wtmp = lines[i].words.clone()
+                lines[i].words = lines[j].words.clone()
+                lines[j].words = wtmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    lines
+}
+
+pub fn parse_lrc(lrc: str) -> Vec<LyricLine> {
+    let result: Vec<LyricLine> = Vec.new()
+    if lrc.trim().is_empty() {
+        return result
+    }
+    for raw_line in lrc.lines() {
+        let line = raw_line.trim()
+        let times: Vec<i64> = Vec.new()
+        let rest = line
+        while rest.starts_with("[") {
+            match find_opt(rest, "]", 0) {
+                .Some(close) => {
+                    match parse_stamp(rest[1..close]) {
+                        .Some(t) => {
+                            times.push(t)
+                            rest = rest[close + 1..].clone()
+                        }
+                        .None => break,
+                    }
+                }
+                .None => break,
+            }
+        }
+        if times.is_empty() {
+            continue
+        }
+        let words = parse_inline_words(rest)
+        let text = collapse_ws(decode_entities(strip_tags(rest))).trim().clone()
+        if text.is_empty() {
+            continue
+        }
+        for t in times {
+            result.push(LyricLine { time_ms: t, text: text.clone(), words: words.clone() })
+        }
+    }
+    sort_lines(move result)
+}
+
+fn frac_millis_ttml(frac: str) -> i64 {
+    let take3 = if frac.len() > 3 { frac[0..3] } else { frac }
+    let n = parse_u64_or(take3, 0).to_i64()
+    if take3.len() == 1 {
+        n * 100
+    } else if take3.len() == 2 {
+        n * 10
+    } else {
+        n
+    }
+}
+
+pub fn try_parse_ttml_time(value: str) -> Option<i64> {
+    let v = value.trim().replace(",", ".")
+    let parts = v.split(":")
+    if parts.len() == 2 {
+        let mm = parse_u64_or(parts[0], 0)
+        let rest = parts[1]
+        let dot = find_opt(rest, ".", 0)
+        let sec_s = match dot {
+            .Some(p) => rest[0..p].clone(),
+            .None => rest.clone(),
+        }
+        let frac_s = match dot {
+            .Some(p) => rest[p + 1..].clone(),
+            .None => "",
+        }
+        let ss = parse_u64_or(sec_s, 0)
+        if mm == 0 && ss == 0 && parts[0].trim().is_empty() {
+            return .None
+        }
+        .Some(((mm * 60 + ss) * 1000).to_i64() + frac_millis_ttml(frac_s))
+    } else if parts.len() == 3 {
+        let hh = parse_u64_or(parts[0], 0)
+        let mm = parse_u64_or(parts[1], 0)
+        let rest = parts[2]
+        let dot = find_opt(rest, ".", 0)
+        let sec_s = match dot {
+            .Some(p) => rest[0..p].clone(),
+            .None => rest.clone(),
+        }
+        let frac_s = match dot {
+            .Some(p) => rest[p + 1..].clone(),
+            .None => "",
+        }
+        let ss = parse_u64_or(sec_s, 0)
+        .Some((((hh * 60 + mm) * 60 + ss) * 1000).to_i64() + frac_millis_ttml(frac_s))
+    } else if parts.len() == 1 {
+        let dot = find_opt(v, ".", 0)
+        let sec_s = match dot {
+            .Some(p) => v[0..p].clone(),
+            .None => v.clone(),
+        }
+        let frac_s = match dot {
+            .Some(p) => v[p + 1..].clone(),
+            .None => "",
+        }
+        if sec_s.trim().is_empty() {
+            .None
+        } else {
+            .Some((parse_u64_or(sec_s, 0) * 1000).to_i64() + frac_millis_ttml(frac_s))
+        }
+    } else {
+        .None
+    }
+}
+
+fn attr_value(tag: str, name: str) -> Option<str> {
+    let needle = "$name=\""
+    match find_opt(tag, needle, 0) {
+        .Some(p) => {
+            let start = p + needle.len()
+            match find_opt(tag, "\"", start) {
+                .Some(end) => .Some(tag[start..end].clone()),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn parse_ttml(ttml: str) -> Vec<LyricLine> {
+    let result: Vec<LyricLine> = Vec.new()
+    if ttml.trim().is_empty() {
+        return result
+    }
+    let n = ttml.len()
+    let i = 0u64
+    while i < n {
+        let lt = match find_opt(ttml, "<p", i) {
+            .Some(p) => p,
+            .None => break,
+        }
+        let gt = match find_opt(ttml, ">", lt) {
+            .Some(p) => p,
+            .None => break,
+        }
+        let begin = attr_value(ttml[lt..gt], "begin")
+        let close = find_opt(ttml, "</p>", gt)
+        match close {
+            .None => break,
+            .Some(c) => {
+                let inner = ttml[gt + 1..c]
+                let words: Vec<LyricWord> = Vec.new()
+                let j = 0u64
+                let inner_n = inner.len()
+                while j < inner_n {
+                    let slt = match find_opt(inner, "<span", j) {
+                        .Some(p) => p,
+                        .None => break,
+                    }
+                    let sgt = match find_opt(inner, ">", slt) {
+                        .Some(p) => p,
+                        .None => break,
+                    }
+                    let wbegin = attr_value(inner[slt..sgt], "begin")
+                    let wend = attr_value(inner[slt..sgt], "end")
+                    let sclose = find_opt(inner, "</span>", sgt)
+                    let span_end = match sclose {
+                        .Some(p) => p,
+                        .None => inner_n,
+                    }
+                    let wtext = collapse_ws(decode_entities(strip_tags(inner[sgt + 1..span_end]))).trim().clone()
+                    if !wtext.is_empty() {
+                        if wbegin is .Some(b) {
+                            if try_parse_ttml_time(b) is .Some(ms) {
+                                let end_ms = match wend {
+                                    .Some(e) => try_parse_ttml_time(e) ?? 0,
+                                    .None => 0,
+                                }
+                                words.push(LyricWord { time_ms: ms, end_ms: end_ms, text: wtext })
+                            }
+                        }
+                    }
+                    j = span_end
+                }
+                let text = collapse_ws(decode_entities(strip_tags(inner))).trim().clone()
+                if !text.is_empty() {
+                    if begin is .Some(b) {
+                        if try_parse_ttml_time(b) is .Some(ms) {
+                            result.push(LyricLine { time_ms: ms, text: text, words: words })
+                        }
+                    }
+                }
+                i = c + 4
+            }
+        }
+    }
+    sort_lines(move result)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Track {
+    connected: bool = false,
+    has_track: bool = false,
+    title: str = "",
+    artist: str = "",
+    album: str = "",
+    is_playing: bool = false,
+    app_name: str = "",
+    position_ms: i64 = 0,
+    duration_ms: i64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LyricsResp {
+    ok: bool = false,
+    instrumental: bool = false,
+    synced: bool = false,
+    plain: str = "",
+    source: str = "",
+    version: str = "",
+    lines_text: str = "",
+}
+
+fn fetch_track(base: str) -> Track needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.get("$base/api/track")
+    http.Client.execute(req)?.filter_status_ok()?.json<Track>()?
+}
+
+fn fetch_lyrics(base: str) -> LyricsResp needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.get("$base/api/lyrics")
+    http.Client.execute(req)?.filter_status_ok()?.json<LyricsResp>()?
+}
+
+fn fmt_dur(ms: i64) -> str {
+    let total = if ms < 0 { 0 } else { ms / 1000 }
+    let sec = total % 60
+    let sec_s = if sec < 10 { "0$sec" } else { "$sec" }
+    "${total / 60}:$sec_s"
+}
+
+fn print_track(track: Track) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !track.connected {
+        std.sys.Stdio.write_out("phone not connected\n")?
+        return
+    }
+    if !track.has_track {
+        std.sys.Stdio.write_out("no active track\n")?
+        return
+    }
+    let mark = if track.is_playing { "▶" } else { "❚❚" }
+    std.sys.Stdio.write_out("$mark ${track.title} — ${track.artist} [${track.app_name}] ${fmt_dur(track.position_ms)} / ${fmt_dur(track.duration_ms)}\n")?
+}
+
+fn print_lines(lines: Vec<LyricLine>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for line in lines {
+        std.sys.Stdio.write_out("[${fmt_dur(line.time_ms)}] ${line.text} (${line.words.len()} words)\n")?
+    }
+}
+
+pub fn main() fails { http.ClientError, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let args = std.os.args()
+        let base = "http://127.0.0.1:39281"
+        let cmd = "status"
+        let file = ""
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--base" && i + 1 < args.len() {
+                base = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if a == "lyrics" || a == "status" {
+                cmd = a.clone()
+            } else if a == "parse-lrc" || a == "parse-ttml" {
+                cmd = a.clone()
+                if i + 1 < args.len() {
+                    file = args[i + 1].clone()
+                    i += 1
+                }
+            } else if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out("usage: scrcpybar [status|lyrics] [--base URL] | parse-lrc FILE | parse-ttml FILE\n")?
+                return
+            }
+            i += 1
+        }
+        while base.ends_with("/") && base.len() > 1 {
+            base = base[0..base.len() - 1].clone()
+        }
+        if cmd == "parse-lrc" || cmd == "parse-ttml" {
+            if file.is_empty() {
+                std.sys.Stdio.write_out("error: missing FILE argument\n")?
+                return
+            }
+            let text = std.sys.Fs.read_text(file)?
+            let lines = if cmd == "parse-lrc" { parse_lrc(text) } else { parse_ttml(text) }
+            print_lines(lines)?
+        } else if cmd == "lyrics" {
+            let resp = fetch_lyrics(base)?
+            if !resp.ok {
+                std.sys.Stdio.write_out("lyrics not found (source: ${resp.source})\n")?
+            } else {
+                std.sys.Stdio.write_out("source: ${resp.source} ${resp.version}\n")?
+                for line in resp.lines_text.lines() {
+                    std.sys.Stdio.write_out("$line\n")?
+                }
+            }
+        } else {
+            let track = fetch_track(base)?
+            print_track(track)?
+        }
+    }
+}
+
+test "parse lrc basic and multiple stamps" {
+    let lines = parse_lrc("[00:01.00]Hello world\n[00:02.50][00:05.00]Chorus\nno stamp here\n")
+    assert lines.len() == 3
+    assert lines[0].time_ms == 1000
+    assert lines[0].text == "Hello world"
+    assert lines[1].time_ms == 2500
+    assert lines[2].time_ms == 5000
+    assert lines[2].text == "Chorus"
+}
+
+test "parse lrc inline words" {
+    let lines = parse_lrc("[00:01.00]<00:01.00>Hel<00:01.50>lo\n")
+    assert lines.len() == 1
+    assert lines[0].text == "Hel lo"
+    assert lines[0].words.len() == 2
+    assert lines[0].words[0].text == "Hel"
+    assert lines[0].words[0].end_ms == 1500
+    assert lines[0].words[1].text == "lo"
+}
+
+test "ttml times" {
+    assert try_parse_ttml_time("01:02:03.5") == .Some(3723500)
+    assert try_parse_ttml_time("02:16") == .Some(136000)
+    assert try_parse_ttml_time("75.25") == .Some(75250)
+    assert try_parse_ttml_time("bad") == .Some(0)
+}
+
+test "parse ttml words" {
+    let ttml = "<tt><body><div><p begin=\"00:01.000\" end=\"00:03.000\"><span begin=\"00:01.000\" end=\"00:01.500\">Hel</span> <span begin=\"00:01.500\" end=\"00:02.000\">lo</span></p></div></body></tt>"
+    let lines = parse_ttml(ttml)
+    assert lines.len() == 1
+    assert lines[0].time_ms == 1000
+    assert lines[0].text == "Hel lo"
+    assert lines[0].words.len() == 2
+    assert lines[0].words[1].end_ms == 2000
+}
+
+test "fetch track via stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/track", 200, r#"{"connected":true,"hasTrack":true,"title":"Song","artist":"Artist","album":"Alb","isPlaying":true,"appName":"YouTube Music","positionMs":61000,"durationMs":200000}"#)
+        let t = fetch_track("http://127.0.0.1:39281")?
+        assert t.title == "Song"
+        assert t.is_playing
+        assert t.duration_ms == 200000
+    }
+}
+
+test "fmt dur" {
+    assert fmt_dur(136000) == "2:16"
+    assert fmt_dur(3723000) == "62:03"
+    assert fmt_dur(-5) == "0:00"
+}

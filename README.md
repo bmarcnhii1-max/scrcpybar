@@ -185,6 +185,16 @@ them itself.
 
 ---
 
+## Blood PoC (experimental)
+
+The blood/ folder contains a small experiment: the LRC/TTML parsers and a tiny CLI
+client for the bridge API reimplemented in the [Blood](https://github.com/anomalyco/blood)
+language. It is **not part of releases** — the production bridge remains Rust. Blood is
+pre-alpha (no Windows binary in releases yet; verified under WSL2/Linux), so this is a
+technology probe only. See blood/README.md.
+
+---
+
 ## Build & development
 
 Build instructions, repository layout, scripts and the HTTP API live in

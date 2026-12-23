@@ -45,6 +45,7 @@ rust/
   lyrics/                  провайдеры слов, backoff, кеши, перевод
   parsers/                 парсеры LRC/TTML/MediaSession и утилиты
   smtc/                    публикация сессии в Windows SMTC
+blood/                     PoC на языке Blood (эксперимент, не в релизе)
 build/                     готовые артефакты релиза и локальный запуск
 docs/                      документация
 ```
